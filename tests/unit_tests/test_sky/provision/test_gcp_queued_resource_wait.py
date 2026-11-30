@@ -197,8 +197,8 @@ def test_intent_committed_before_mutation_and_unsent_group_resumes(queue):
 @pytest.mark.parametrize('status', [400, 401, 403, 429])
 def test_definitive_create_rejection_survives_restart(queue, status):
     api, _ = queue
-    api.create.side_effect = lambda **_: mock.Mock(
-        execute=mock.Mock(side_effect=_http_error(status)))
+    api.create.side_effect = lambda **_: mock.Mock(execute=mock.Mock(
+        side_effect=_http_error(status)))
     with pytest.raises(errors.HttpError):
         _create()
     row = next(iter(wait.load(_path())['resources'].values()))
@@ -236,6 +236,59 @@ def test_journal_scan_fences_disappearance_unless_retirement_is_proven(
             list(wait.journals())
 
 
+@pytest.mark.parametrize('state',
+                         ['WAITING_FOR_RESOURCES', 'ACCEPTED', 'CREATING'])
+def test_pending_request_survives_until_one_week(queue, monkeypatch, state):
+    api, resources = queue
+    clock = [1000.0]
+    monkeypatch.setattr(wait.time, 'time', lambda: clock[0])
+    with pytest.raises(exceptions.ExecutionPausedError):
+        _create()
+    original = wait.load(_path())
+    row = next(iter(resources.values()))
+    row['state']['state'] = state
+    deadline = 1000 + 7 * 24 * 60 * 60
+    for elapsed in (6001, 6 * 24 * 60 * 60, 7 * 24 * 60 * 60 - 1):
+        clock[0] = 1000 + elapsed
+        with pytest.raises(exceptions.ExecutionPausedError):
+            wait.create(_path())
+        assert wait.load(_path()) == original
+    clock[0] = deadline
+    with pytest.raises(common.ProvisionerError):
+        wait.wait(_path())
+    assert api.create.call_count == 1
+    api.delete.assert_not_called()
+    assert original['queue_started_at'] == 1000
+    assert original['queue_deadline'] == deadline
+
+
+def test_legacy_deadline_extends_once_from_original_start(queue, monkeypatch):
+    api, resources = queue
+    clock = [1000.0]
+    monkeypatch.setattr(wait.time, 'time', lambda: clock[0])
+    with pytest.raises(exceptions.ExecutionPausedError):
+        _create()
+    original = wait.load(_path())
+    original.pop('queue_started_at')
+    original['queue_deadline'] = 7000
+    wait.save(_path(), original)
+    next(iter(resources.values()))['state']['state'] = 'WAITING_FOR_RESOURCES'
+    deadline = 1000 + 7 * 24 * 60 * 60
+    for now in (7001, deadline - 1):
+        clock[0] = now
+        with pytest.raises(exceptions.ExecutionPausedError):
+            wait.wait(_path())
+        expected = dict(original,
+                        queue_started_at=1000,
+                        queue_deadline=deadline)
+        assert wait.load(_path()) == expected
+    clock[0] = deadline
+    with pytest.raises(common.ProvisionerError):
+        wait.wait(_path())
+    assert api.create.call_count == 1
+    api.delete.assert_not_called()
+
+
 def test_deadline_and_one_provisioning_grace_survive_reentry(
         queue, monkeypatch):
     _, resources = queue
@@ -244,20 +297,21 @@ def test_deadline_and_one_provisioning_grace_survive_reentry(
     with pytest.raises(exceptions.ExecutionPausedError):
         _create()
     row = next(iter(resources.values()))
-    clock[0] = 6999
+    deadline = 1000 + 7 * 24 * 60 * 60
+    clock[0] = deadline - 1
     row['state']['state'] = 'PROVISIONING'
     assert not wait.check(_path())
-    clock[0] = 7200
+    clock[0] = deadline + 200
     row['state']['state'] = 'ACCEPTED'
     assert not wait.check(_path())
-    clock[0] = 7899
+    clock[0] = deadline + 899
     row['state']['state'] = 'PROVISIONING'
     with pytest.raises(common.ProvisionerError):
         wait.wait(_path())
     value = wait.load(_path())
-    assert value['queue_deadline'] == 7000
+    assert value['queue_deadline'] == deadline
     assert next(iter(
-        value['resources'].values()))['provisioning_deadline'] == 7899
+        value['resources'].values()))['provisioning_deadline'] == deadline + 899
 
 
 def test_another_request_cannot_adopt_wait_or_change_contract(

@@ -10,6 +10,19 @@ create, missing resource, changed generation, or changed contract parks for
 reconciliation without replacement or teardown. Native teardown retires the
 journal only after the complete cluster's queued resources are absent.
 
+The capacity-wait deadline is seven days (604,800 seconds) from the original
+allocation intent, for both durable API requests and blocking launches.
+Reentry and server restarts do not restart that clock. The first observed
+`PROVISIONING` transition can extend the deadline to allow a bounded 15-minute
+provisioning grace period. Explicit provider failures still fail immediately;
+ownership and uncertain-create fences remain enforced.
+
+On first read, the upgraded runtime extends older version-1 journals from their
+fixed 6,000-second deadline to seven days after the same original start time.
+It persists that start time and deadline without changing request IDs, provider
+resources, immutable launch inputs, or native ownership. Existing longer
+deadlines are retained.
+
 For a persistent **single-supervisor** API installation, set
 `SKYPILOT_DURABLE_TPU_REQUESTS=1` in its service environment. This retains the
 request database, logs, client uploads and blobs across restarts. Back these up
@@ -125,6 +138,13 @@ forward repair; restoring a duplicate active row is not a safe rollback.
    replica status was stale. Verify no repeated thread-start errors, and match
    each replacement to its original request or a safely retired prior generation.
    New worker IDs must exceed all worker IDs retained at controller startup.
+6. With an isolated fake provider and clock, advance a waiting request past
+   6,000 seconds and to just before seven days. Confirm the same request remains
+   parked with no additional create or delete calls. At seven days, confirm the
+   timeout is raised. Repeat with an old journal lacking `queue_started_at`;
+   confirm its deadline extends once from the original start and survives
+   reentry without further extension. A first provisioning transition just
+   before the deadline must retain its single 15-minute grace period.
 
 ## Terminal allocation reconciliation
 

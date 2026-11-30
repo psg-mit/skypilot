@@ -527,6 +527,24 @@ def queued_resource_clock(monkeypatch):
     return clock
 
 
+def test_blocking_queue_wait_preserves_pending_request_for_one_week(
+        tpu_api, monkeypatch):
+    clock = _QueuedResourceClock()
+    monkeypatch.setattr(instance_utils, 'time', clock)
+    monkeypatch.setattr(instance_utils.constants, 'POLL_INTERVAL', 60 * 60)
+    queued = tpu_api.projects().locations().queuedResources()
+    queued.get.return_value.execute.return_value = _queued_resource(
+        state='WAITING_FOR_RESOURCES')
+
+    with pytest.raises(common.ProvisionerError, match='Timed out'):
+        instance_utils.GCPTPUVMInstance.wait_for_queued_resource(
+            PROJECT, ZONE, 'request')
+
+    assert clock.now == 7 * 24 * 60 * 60
+    queued.create.assert_not_called()
+    queued.delete.assert_not_called()
+
+
 def test_queued_resource_late_provisioning_can_finish(tpu_api,
                                                       queued_resource_clock):
     queued = tpu_api.projects().locations().queuedResources()

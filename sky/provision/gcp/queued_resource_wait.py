@@ -26,7 +26,8 @@ from sky.utils import context
 pool_cleanup = adaptors_common.LazyImport('sky.serve.tpu_cleanup')
 JOURNAL_ROOT = pathlib.Path('~/.sky/gcp_queue_waits')
 POLL_SECONDS = 30
-QUEUE_TIMEOUT = 6000
+QUEUE_TIMEOUT = 7 * 24 * 60 * 60
+_LEGACY_QUEUE_TIMEOUT = 6000
 PROVISIONING_GRACE = 900
 DEFINITIVE_CREATE_ERRORS = (400, 401, 403, 429)
 
@@ -255,6 +256,7 @@ def prepare(path: pathlib.Path, project: str, zone: str, cluster: str,
         canonical = canonical_parent(project, zone)
     except Exception:  # pylint: disable=broad-except
         pause(path, 'TPU project identity unavailable; no create sent')
+    started_at = time.time()
     value: dict = dict(version=1,
                        stage='creating',
                        request_id=common_utils.get_current_request_id(),
@@ -262,7 +264,8 @@ def prepare(path: pathlib.Path, project: str, zone: str, cluster: str,
                        zone=zone,
                        cluster=cluster,
                        contract=copy.deepcopy(expected),
-                       queue_deadline=time.time() + QUEUE_TIMEOUT,
+                       queue_started_at=started_at,
+                       queue_deadline=started_at + QUEUE_TIMEOUT,
                        resources={
                            name: dict(body=body,
                                       phase='prepared',
@@ -384,6 +387,18 @@ def _raise_terminal(name: str, details: dict) -> None:
     raise error
 
 
+def _extend_queue_deadline(path: pathlib.Path, value: dict) -> float:
+    """Extend legacy waits once, without resetting their original start time."""
+    previous = value['queue_deadline']
+    # Older version-1 journals saved only the fixed 6,000-second deadline.
+    started_at = value.get('queue_started_at', previous - _LEGACY_QUEUE_TIMEOUT)
+    deadline = max(previous, started_at + QUEUE_TIMEOUT)
+    if 'queue_started_at' not in value or deadline != previous:
+        value.update(queue_started_at=started_at, queue_deadline=deadline)
+        save(path, value)
+    return deadline
+
+
 def check(path: pathlib.Path, *, raise_terminal: bool = False) -> bool:
     """Read all original resources; return True only when execution can resume.
 
@@ -391,6 +406,7 @@ def check(path: pathlib.Path, *, raise_terminal: bool = False) -> bool:
     bounded timeout returns to the executor for normal native error/cleanup.
     """
     value = load(path)
+    queue_deadline = _extend_queue_deadline(path, value)
     api = _resources()
     ready = True
     for name, row in value['resources'].items():
@@ -424,8 +440,7 @@ def check(path: pathlib.Path, *, raise_terminal: bool = False) -> bool:
         state = resource.get('state', {}).get('state')
         if state == 'PROVISIONING' and 'provisioning_deadline' not in row:
             row['provisioning_deadline'] = time.time() + PROVISIONING_GRACE
-        deadline = max(value['queue_deadline'],
-                       row.get('provisioning_deadline', 0))
+        deadline = max(queue_deadline, row.get('provisioning_deadline', 0))
         if state == 'FAILED' or (state != 'ACTIVE' and time.time() >= deadline):
             save(path, value)
             if raise_terminal:
