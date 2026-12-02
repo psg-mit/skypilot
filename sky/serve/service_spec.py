@@ -454,6 +454,11 @@ class SkyServiceSpec:
                                 self.downscale_delay_seconds)
             else:
                 add_if_not_none('pool', 'workers', self.min_replicas)
+            if (self.initial_delay_seconds !=
+                    constants.DEFAULT_INITIAL_DELAY_SECONDS):
+                add_if_not_none('readiness_probe', 'path', self.readiness_path)
+                add_if_not_none('readiness_probe', 'initial_delay_seconds',
+                                self.initial_delay_seconds)
             return config
 
         add_if_not_none('readiness_probe', 'path', self.readiness_path)

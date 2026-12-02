@@ -3,12 +3,28 @@ import pickle
 
 import pytest
 
+import sky
 from sky.serve import constants as serve_constants
 from sky.serve import service_spec
 
 
 class TestPoolConfiguration:
     """Test pool configuration validation in SkyServiceSpec."""
+
+    def test_pool_startup_deadline_survives_task_serialization(self):
+        pool = {'workers': 1}
+        default = sky.Task.from_yaml_config({'pool': pool})
+        assert default.to_yaml_config()['service'] == {'pool': pool}
+
+        probe = {'path': '/', 'initial_delay_seconds': 2100}
+        task = sky.Task.from_yaml_config({
+            'service': {'pool': pool, 'readiness_probe': probe},
+        })
+        config = task.to_yaml_config()
+        assert config['service'] == {'pool': pool, 'readiness_probe': probe}
+        loaded = sky.Task.from_yaml_config(config)
+        assert loaded.service.pool
+        assert loaded.service.initial_delay_seconds == 2100
 
     def test_pool_with_min_and_max_workers_without_workers(self):
         """Test that pool can be specified with min_workers and max_workers
