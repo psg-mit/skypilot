@@ -26,6 +26,7 @@ class RequestName(str, enum.Enum):
     CLUSTER_STATUS = 'status'
     CLUSTER_ENDPOINTS = 'endpoints'
     CLUSTER_DOWN = 'down'
+    CLUSTER_DOWN_EXACT = 'down_exact'
     CLUSTER_START = 'start'
     CLUSTER_AUTOSTOP = 'autostop'
     CLUSTER_QUEUE = 'queue'

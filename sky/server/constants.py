@@ -11,7 +11,7 @@ from sky.skylet import runtime_utils
 # based on version info is needed.
 # For more details and code guidelines, refer to:
 # https://docs.skypilot.co/en/latest/developers/CONTRIBUTING.html#backward-compatibility-guidelines
-API_VERSION = 65  # incarnation-fenced managed-job pool shutdown
+API_VERSION = 66  # incarnation-fenced VM cluster shutdown
 
 # The minimum peer API version that the code should still work with.
 # Notes (dev):
@@ -19,6 +19,9 @@ API_VERSION = 65  # incarnation-fenced managed-job pool shutdown
 # - Compatibility code for versions lower than this can be safely removed.
 # Refer to API_VERSION for more details.
 MIN_COMPATIBLE_API_VERSION = 24
+
+MIN_CLUSTER_DOWN_EXACT_API_VERSION = 66
+CLUSTER_INCARNATION_TEARDOWN = 'cluster-incarnation-teardown-v1'
 
 # The semantic version of the minimum compatible API version.
 # Refer to MIN_COMPATIBLE_API_VERSION for more details.

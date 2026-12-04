@@ -4721,10 +4721,41 @@ class CloudVmRayBackend(backends.Backend['CloudVmRayResourceHandle']):
                 if not storage.persistent:
                     storage.delete()
 
+    def teardown_exact(self, cluster_name: str,
+                       expected_cluster_hash: str) -> None:
+        """Terminate only the requested incarnation while holding its lock."""
+        termination_lock = backend_utils.cluster_teardown_lock_id(cluster_name)
+        status_lock = backend_utils.cluster_status_lock_id(cluster_name)
+        timeout = backend_utils.CLUSTER_STATUS_LOCK_TIMEOUT_SECONDS
+        with locks.get_lock(termination_lock, timeout=timeout):
+            with locks.get_lock(status_lock, timeout=timeout):
+                record = global_user_state.get_cluster_from_name(cluster_name)
+                if (record is None or
+                        record['cluster_hash'] != expected_cluster_hash):
+                    raise exceptions.StaleResourceIncarnationError(
+                        f'Cluster {cluster_name!r} no longer matches the '
+                        'expected incarnation.')
+                handle = record['handle']
+                if not isinstance(handle, CloudVmRayResourceHandle):
+                    raise exceptions.NotSupportedError(
+                        'Exact teardown requires a VM-backed cluster.')
+                backend_utils.check_owner_identity(cluster_name)
+                self.teardown_no_lock(handle,
+                                      terminate=True,
+                                      cancel_cluster_requests=False)
+
     def _teardown(self,
                   handle: CloudVmRayResourceHandle,
                   terminate: bool,
                   purge: bool = False):
+        lock_id = backend_utils.cluster_teardown_lock_id(handle.cluster_name)
+        with locks.get_lock(
+                lock_id,
+                timeout=backend_utils.CLUSTER_STATUS_LOCK_TIMEOUT_SECONDS):
+            self._teardown_legacy(handle, terminate, purge)
+
+    def _teardown_legacy(self, handle: CloudVmRayResourceHandle,
+                         terminate: bool, purge: bool):
         """Tear down or stop the cluster.
 
         Args:
@@ -5537,7 +5568,8 @@ class CloudVmRayBackend(backends.Backend['CloudVmRayResourceHandle']):
                          purge: bool = False,
                          post_teardown_cleanup: bool = True,
                          refresh_cluster_status: bool = True,
-                         remove_from_db: bool = True) -> None:
+                         remove_from_db: bool = True,
+                         cancel_cluster_requests: bool = True) -> None:
         """Teardown the cluster without acquiring the cluster status lock.
 
         NOTE: This method should not be called without holding the cluster
@@ -5558,25 +5590,23 @@ class CloudVmRayBackend(backends.Backend['CloudVmRayResourceHandle']):
                 f'{handle.cluster_name}: '
                 f'{common_utils.format_exception(e, use_bracket=True)}')
 
-        exclude_request_to_kill = 'sky.down' if terminate else 'sky.stop'
-        # We have to kill the cluster requests again within the lock, because
-        # any pending requests on the same cluster should be cancelled after
-        # the cluster is terminated/stopped. Otherwise, it will be quite
-        # confusing to see the cluster restarted immediately after it is
-        # terminated/stopped, when there is a pending launch request.
-        try:
-            # TODO(zhwu): we should get rid of this when it is being called
-            # internally without involving an API server, e.g., when a
-            # controller is trying to terminate a cluster.
-            requests_lib.kill_cluster_requests(handle.cluster_name,
-                                               exclude_request_to_kill)
-        except Exception as e:  # pylint: disable=broad-except
-            # We allow the failure to kill other launch requests, because
-            # it is not critical to the cluster teardown.
-            logger.warning(
-                'Failed to kill other launch requests for the '
-                f'cluster {handle.cluster_name}: '
-                f'{common_utils.format_exception(e, use_bracket=True)}')
+        if cancel_cluster_requests:
+            exclude_request_to_kill = 'sky.down' if terminate else 'sky.stop'
+            # Legacy stop/down also cancels pending requests for that name.
+            # Exact teardown leaves later requests independent.
+            try:
+                # TODO(zhwu): we should get rid of this when it is being called
+                # internally without involving an API server, e.g., when a
+                # controller is trying to terminate a cluster.
+                requests_lib.kill_cluster_requests(handle.cluster_name,
+                                                   exclude_request_to_kill)
+            except Exception as e:  # pylint: disable=broad-except
+                # We allow the failure to kill other launch requests, because
+                # it is not critical to the cluster teardown.
+                logger.warning(
+                    'Failed to kill other launch requests for the '
+                    f'cluster {handle.cluster_name}: '
+                    f'{common_utils.format_exception(e, use_bracket=True)}')
         cluster_status_fetched = False
         # A status refresh with no live TPU guests tries post-teardown cleanup.
         # Its durable-allocation guard must retain native state while the queue
