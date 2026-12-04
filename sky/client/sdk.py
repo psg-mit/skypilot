@@ -1595,6 +1595,26 @@ def down(
 
 @usage_lib.entrypoint
 @server_common.check_server_healthy_or_start
+@versions.minimal_api_version(
+    server_constants.MIN_CLUSTER_DOWN_EXACT_API_VERSION)
+def down_exact(*, cluster_name: str,
+               expected_cluster_hash: str) -> server_common.RequestId[None]:
+    """Submit a non-purging, non-replayed shutdown of one VM cluster."""
+    body = payloads.ClusterDownExactBody(
+        cluster_name=cluster_name, expected_cluster_hash=expected_cluster_hash)
+    # Use the SDK's normal credentials without retrying the mutation.
+    # pylint: disable-next=protected-access
+    url, kwargs = server_common._prepare_authenticated_request_params(
+        '/down_exact',
+        json=body.model_dump(mode='json'),
+        timeout=(5, 20),
+        allow_redirects=False)
+    return server_common.get_request_id(
+        rest.request_without_retry('POST', url, **kwargs))
+
+
+@usage_lib.entrypoint
+@server_common.check_server_healthy_or_start
 @annotations.client_api
 def stop(
     cluster_name: str,

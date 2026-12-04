@@ -389,6 +389,11 @@ class StopOrDownBody(RequestBody):
     graceful_timeout: Optional[int] = None
 
 
+class ClusterDownExactBody(RequestBody):
+    cluster_name: str
+    expected_cluster_hash: str
+
+
 class StatusBody(RequestBody):
     """The request body for the status endpoint."""
     cluster_names: Optional[List[str]] = None

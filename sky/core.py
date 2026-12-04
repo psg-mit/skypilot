@@ -1,6 +1,7 @@
 """SDK functions for cluster/job management."""
 import concurrent.futures
 import json
+import re
 import shlex
 import typing
 from typing import Any, Dict, List, Literal, Optional, Tuple, Union
@@ -959,6 +960,17 @@ def down(cluster_name: str,
     usage_lib.record_cluster_name_for_current_operation(cluster_name)
     _maybe_run_down_hooks(handle, backend, cluster_name)
     backend.teardown(handle, terminate=True, purge=purge)
+
+
+@usage_lib.entrypoint
+def down_exact(cluster_name: str, expected_cluster_hash: str) -> None:
+    """Terminate a VM cluster only if its exact incarnation still exists."""
+    if not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}', cluster_name):
+        raise ValueError('Invalid cluster name for exact teardown.')
+    if not expected_cluster_hash:
+        raise ValueError('Exact teardown requires a cluster hash.')
+    cloud_vm_ray_backend.CloudVmRayBackend().teardown_exact(
+        cluster_name, expected_cluster_hash)
 
 
 def _maybe_run_teardown_hooks(handle: 'backends.ResourceHandle',

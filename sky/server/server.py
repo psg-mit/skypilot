@@ -2471,6 +2471,22 @@ async def down(request: fastapi.Request,
     )
 
 
+@app.post('/down_exact')
+async def down_exact(request: fastapi.Request,
+                     body: payloads.ClusterDownExactBody) -> None:
+    """Schedule teardown of one exact cluster incarnation."""
+    await _reject_cluster_write_for_unauthorized(request, body.cluster_name)
+    await executor.schedule_request_async(
+        request_id=request.state.request_id,
+        request_name=request_names.RequestName.CLUSTER_DOWN_EXACT,
+        request_body=body,
+        func=core.down_exact,
+        schedule_type=requests_lib.ScheduleType.SHORT,
+        request_cluster_name=body.cluster_name,
+        auth_user=request.state.auth_user,
+    )
+
+
 @app.post('/start')
 async def start(request: fastapi.Request,
                 start_body: payloads.StartBody) -> None:
@@ -3433,9 +3449,10 @@ async def health(request: fastapi.Request) -> responses.APIHealthResponse:
         version=sky.__version__,
         version_on_disk=common.get_skypilot_version_on_disk(),
         commit=sky.__commit__,
-        teardown_capabilities=([serve_constants.POOL_INCARNATION_TEARDOWN]
-                               if serve_utils.is_consolidation_mode(
-                                   pool=True) else []),
+        teardown_capabilities=(
+            [server_constants.CLUSTER_INCARNATION_TEARDOWN] +
+            ([serve_constants.POOL_INCARNATION_TEARDOWN]
+             if serve_utils.is_consolidation_mode(pool=True) else [])),
         # Whether basic auth on api server is enabled
         basic_auth_enabled=os.environ.get(constants.ENV_VAR_ENABLE_BASIC_AUTH,
                                           'false').lower() == 'true',

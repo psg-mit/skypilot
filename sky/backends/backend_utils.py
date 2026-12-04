@@ -4678,6 +4678,11 @@ def cluster_status_lock_id(cluster_name: str) -> str:
     return f'{cluster_name}_status'
 
 
+def cluster_teardown_lock_id(cluster_name: str) -> str:
+    """Serialize teardown paths that can retire a cluster status lock."""
+    return f'{cluster_name}_teardown'
+
+
 def cluster_file_mounts_lock_id(cluster_name: str) -> str:
     """Get the lock ID for cluster file mounts operations."""
     return f'{cluster_name}_file_mounts'

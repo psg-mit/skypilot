@@ -109,6 +109,7 @@ from sky.client.sdk import cancel
 from sky.client.sdk import cost_report
 from sky.client.sdk import create_debug_dump
 from sky.client.sdk import down
+from sky.client.sdk import down_exact
 from sky.client.sdk import download_debug_dump
 from sky.client.sdk import download_logs
 from sky.client.sdk import endpoints
@@ -228,6 +229,7 @@ __all__ = [
     'start',
     'stop',
     'down',
+    'down_exact',
     'autostop',
     'cost_report',
     'endpoints',
