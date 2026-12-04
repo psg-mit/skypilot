@@ -18,6 +18,8 @@ PORT_SELECTION_FILE_LOCK_PATH = '~/.sky/skyserve_port_selection.lock'
 
 # Signal file path for controller to handle signals.
 SIGNAL_FILE_PATH = '~/.sky/signals/sky_serve_controller_signal_{}'
+EXACT_POOL_SHUTDOWN_PATH = '~/.sky/signals/sky_pool_shutdown_exact_{}'
+POOL_INCARNATION_TEARDOWN = 'pool-incarnation-teardown-v1'
 
 # The consolidation mode lock ensures that if multiple API servers are running
 # at the same time (e.g. during a rolling update), recovery can only happen once

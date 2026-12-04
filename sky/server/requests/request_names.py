@@ -57,6 +57,7 @@ class RequestName(str, enum.Enum):
     JOBS_DOWNLOAD_LOGS = 'jobs.download_logs'
     JOBS_POOL_APPLY = 'jobs.pool_apply'
     JOBS_POOL_DOWN = 'jobs.pool_down'
+    JOBS_POOL_DOWN_EXACT = 'jobs.pool_down_exact'
     JOBS_POOL_STATUS = 'jobs.pool_status'
     JOBS_POOL_LOGS = 'jobs.pool_logs'
     JOBS_POOL_SYNC_DOWN_LOGS = 'jobs.pool_sync_down_logs'

@@ -25,6 +25,7 @@ from sky.backends import backend_utils
 from sky.catalog import common as service_catalog_common
 from sky.data import storage as storage_lib
 from sky.serve import constants as serve_constants
+from sky.serve import pool_shutdown
 from sky.serve import runner as serve_runner
 from sky.serve import serve_rpc_utils
 from sky.serve import serve_state
@@ -727,6 +728,8 @@ def apply(
                 # friendlier message so a user who just ran `sky serve down`
                 # and immediately re-applies isn't pushed to --purge.
                 svc_status = service_record['status']
+                if pool and pool_shutdown.pending(service_name, service_record):
+                    svc_status = serve_state.ServiceStatus.SHUTTING_DOWN
                 if svc_status in (
                         serve_state.ServiceStatus.terminal_statuses()):
                     noun = 'pool' if pool else 'service'

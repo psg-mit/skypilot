@@ -609,6 +609,10 @@ class AWSAzFetchingError(SkyPilotExcludeArgsBaseException):
         super().__init__(reason.message)
 
 
+class StaleResourceIncarnationError(RuntimeError):
+    """The name no longer identifies the exact resource in the request."""
+
+
 class ServeUserTerminatedError(Exception):
     """Raised by serve controller when a user tear down the service."""
     pass

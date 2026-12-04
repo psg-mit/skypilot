@@ -937,6 +937,13 @@ class JobsPoolDownBody(RequestBody):
     purge: bool = False
 
 
+class JobsPoolDownExactBody(RequestBody):
+    """Non-purging teardown for one native pool incarnation."""
+    pool_name: str = pydantic.Field(min_length=1)
+    expected_pool_hash: str = pydantic.Field(min_length=1)
+    expected_pool_version: int = pydantic.Field(gt=0, strict=True)
+
+
 class JobsPoolStatusBody(RequestBody):
     """The request body for the jobs pool status endpoint."""
     pool_names: Optional[Union[str, List[str]]]
