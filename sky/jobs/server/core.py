@@ -15,6 +15,7 @@ from urllib import parse as urlparse
 import uuid
 
 import colorama
+import filelock
 from pydantic import SecretStr as _SecretStr
 
 from sky import backends
@@ -41,6 +42,7 @@ from sky.jobs import utils as managed_job_utils
 from sky.metrics import utils as metrics_lib
 from sky.provision import common as provision_common
 from sky.schemas.api import responses
+from sky.serve import pool_shutdown
 from sky.serve import serve_state
 from sky.serve import serve_utils
 from sky.serve.server import impl
@@ -478,77 +480,86 @@ def _maybe_submit_job_locally(
     pathlib.Path(prefix).expanduser().mkdir(parents=True, exist_ok=True)
     job_ids = []
     pool = dag.pool
-    pool_hash = None
+    registration_lock: typing.ContextManager = contextlib.nullcontext()
     if pool is not None:
-        pool_hash = serve_state.get_service_hash(pool)
-        # Already checked in the sdk.
-        assert pool_hash is not None, f'Pool {pool} not found'
-    for _ in range(num_jobs):
-        # TODO(tian): We should have a separate name for each job when
-        # submitting multiple jobs. Current blocker is that we are sharing
-        # the same dag object for all jobs. Maybe we can do copy.copy() for
-        # each job and then give it a unique name (e.g. append job id after
-        # the task name). The name of the dag also needs to be aligned with
-        # the task name.
-        # Execution mode: 'parallel' for job groups, 'serial' for pipelines and
-        # single jobs
-        execution_mode = (dag.execution.value
-                          if dag.execution else DEFAULT_EXECUTION.value)
-        # Detect batch coordinator jobs (ds.map()) via task metadata.
-        is_batch = any(
-            t.metadata.get('batch_coordinator', False) for t in dag.tasks)
-        assert dag.name is not None, 'dag must have a name'
-        # Read the resolver-set thread-local directly. `force_user_workspace`
-        # would drop back to the literal 'default' for users who never set
-        # `active_workspace` server-side, which breaks users without
-        # access to the 'default' workspace.
-        # A dynamic task gets its ordinal within the root's tree here, from
-        # the counter on the root's row (race-free without a lock of ours).
-        dynamic_task_index = (
-            managed_job_state.next_dynamic_task_index(root_job_id)
-            if root_job_id is not None else None)
-        consolidation_mode_job_id = (
-            managed_job_state.set_job_info_without_job_id(
-                dag.name,
-                workspace=skypilot_config.get_active_workspace(),
-                entrypoint=common_utils.get_current_command(),
-                pool=pool,
-                pool_hash=pool_hash,
-                user_hash=common_utils.get_user_hash(),
-                execution=execution_mode,
-                is_batch=is_batch,
-                file_mounts_blob_id=file_mounts_blob_id,
-                parent_job_id=parent_job_id,
-                parent_task_id=parent_task_id,
-                root_job_id=root_job_id,
-                dynamic_task_index=dynamic_task_index))
-        if depends_on:
-            managed_job_state.set_job_dependencies(consolidation_mode_job_id,
-                                                   depends_on)
-        for task_id, task in enumerate(dag.tasks):
-            resources_str = backend_utils.get_task_resources_str(
-                task, is_managed_job=True)
-            # For job groups, determine which tasks are primary vs auxiliary.
-            # For non-job-groups (single jobs, pipelines),
-            # is_primary_in_job_group is None for all tasks.
-            is_primary_in_job_group: Optional[bool] = None
-            if dag.is_job_group():
-                is_primary_in_job_group = (dag.primary_tasks is None or
-                                           task.name in dag.primary_tasks)
-            assert task.name is not None, 'task must have a name'
-            # A job group's tasks all start waiting now; so does task 0 of
-            # anything. A pipeline's later tasks are waiting on the task before
-            # them, not on us, so their origin is written at the handoff. A job
-            # with dependencies waits on them; the controller writes its origin
-            # once they have succeeded.
-            eligible_at = (time.time() if
-                           (task_id == 0 or dag.is_job_group()) and
-                           not depends_on else None)
-            managed_job_state.set_pending(consolidation_mode_job_id, task_id,
-                                          task.name, resources_str,
-                                          task.metadata_json,
-                                          is_primary_in_job_group, eligible_at)
-        job_ids.append(consolidation_mode_job_id)
+        # Validate before using a caller's pool name in a filesystem path.
+        if serve_state.get_service_hash(pool) is None:
+            raise exceptions.PoolDoesNotExistError(f'Pool {pool!r} not found.')
+        registration_lock = filelock.FileLock(
+            serve_utils.get_service_filelock_path(pool))
+    with registration_lock:
+        pool_hash = None
+        if pool is not None:
+            record = serve_state.get_service_from_name(pool)
+            if record is None or not record['pool'] or record['hash'] is None:
+                raise exceptions.PoolDoesNotExistError(
+                    f'Pool {pool!r} not found.')
+            if (record['status'] == serve_state.ServiceStatus.SHUTTING_DOWN or
+                    pool_shutdown.pending(pool, record)):
+                raise RuntimeError(f'Pool {pool!r} is shutting down.')
+            pool_hash = record['hash']
+        for _ in range(num_jobs):
+            # TODO(tian): We should have a separate name for each job when
+            # submitting multiple jobs. Current blocker is that we are sharing
+            # the same dag object for all jobs. Maybe we can do copy.copy() for
+            # each job and then give it a unique name (e.g. append job id after
+            # the task name). The name of the dag also needs to be aligned with
+            # the task name.
+            # Use parallel execution for groups and serial for pipelines
+            # or single jobs.
+            execution_mode = (dag.execution.value
+                              if dag.execution else DEFAULT_EXECUTION.value)
+            # Detect batch coordinator jobs (ds.map()) via task metadata.
+            is_batch = any(
+                t.metadata.get('batch_coordinator', False) for t in dag.tasks)
+            assert dag.name is not None, 'dag must have a name'
+            # Use the resolved thread-local workspace. Forcing the user
+            # workspace could fall back to an inaccessible default.
+            # A dynamic task gets its ordinal within the root's tree here, from
+            # the counter on the root's row (race-free without a lock of ours).
+            dynamic_task_index = (
+                managed_job_state.next_dynamic_task_index(root_job_id)
+                if root_job_id is not None else None)
+            consolidation_mode_job_id = (
+                managed_job_state.set_job_info_without_job_id(
+                    dag.name,
+                    workspace=skypilot_config.get_active_workspace(),
+                    entrypoint=common_utils.get_current_command(),
+                    pool=pool,
+                    pool_hash=pool_hash,
+                    user_hash=common_utils.get_user_hash(),
+                    execution=execution_mode,
+                    is_batch=is_batch,
+                    file_mounts_blob_id=file_mounts_blob_id,
+                    parent_job_id=parent_job_id,
+                    parent_task_id=parent_task_id,
+                    root_job_id=root_job_id,
+                    dynamic_task_index=dynamic_task_index))
+            if depends_on:
+                managed_job_state.set_job_dependencies(
+                    consolidation_mode_job_id, depends_on)
+            for task_id, task in enumerate(dag.tasks):
+                resources_str = backend_utils.get_task_resources_str(
+                    task, is_managed_job=True)
+                # Identify primary tasks in job groups. Single jobs and
+                # pipelines leave is_primary_in_job_group unset.
+                is_primary_in_job_group: Optional[bool] = None
+                if dag.is_job_group():
+                    is_primary_in_job_group = (dag.primary_tasks is None or
+                                               task.name in dag.primary_tasks)
+                assert task.name is not None, 'task must have a name'
+                # First tasks and job-group tasks become eligible now unless
+                # dependencies are set. The controller records eligibility
+                # at later pipeline handoffs and dependency completion.
+                eligible_at = (time.time() if
+                               (task_id == 0 or dag.is_job_group()) and
+                               not depends_on else None)
+                managed_job_state.set_pending(consolidation_mode_job_id,
+                                              task_id, task.name, resources_str,
+                                              task.metadata_json,
+                                              is_primary_in_job_group,
+                                              eligible_at)
+            job_ids.append(consolidation_mode_job_id)
     return job_ids
 
 
@@ -2269,6 +2280,13 @@ def pool_down(
 ) -> None:
     """Delete a pool."""
     return impl.down(pool_names, all, purge, pool=True)
+
+
+@usage_lib.entrypoint
+def pool_down_exact(pool_name: str, expected_pool_hash: str,
+                    expected_pool_version: int) -> None:
+    """Tear down only the audited idle incarnation of a pool."""
+    pool_shutdown.schedule(pool_name, expected_pool_hash, expected_pool_version)
 
 
 @usage_lib.entrypoint

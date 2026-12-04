@@ -1079,6 +1079,27 @@ def pool_down(
 
 @usage_lib.entrypoint
 @server_common.check_server_healthy_or_start
+@versions.minimal_api_version(
+    server_constants.MIN_JOBS_POOL_DOWN_EXACT_API_VERSION)
+def pool_down_exact(
+        *, pool_name: str, expected_pool_hash: str,
+        expected_pool_version: int) -> server_common.RequestId[None]:
+    """Schedule non-purging teardown of exactly this idle pool."""
+    body = payloads.JobsPoolDownExactBody(
+        pool_name=pool_name,
+        expected_pool_hash=expected_pool_hash,
+        expected_pool_version=expected_pool_version)
+    response = server_common.make_authenticated_request(
+        'POST',
+        '/jobs/pool_down_exact',
+        json=body.model_dump(mode='json'),
+        timeout=(5, 20),
+        retry=False)
+    return server_common.get_request_id(response)
+
+
+@usage_lib.entrypoint
+@server_common.check_server_healthy_or_start
 @versions.minimal_api_version(12)
 def pool_status(
     pool_names: Optional[Union[str, List[str]]],

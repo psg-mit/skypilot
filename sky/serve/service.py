@@ -25,6 +25,7 @@ from sky.data import data_utils
 from sky.serve import constants
 from sky.serve import controller
 from sky.serve import load_balancer
+from sky.serve import pool_shutdown
 from sky.serve import replica_managers
 from sky.serve import serve_state
 from sky.serve import serve_utils
@@ -621,6 +622,18 @@ def _start(service_name: str,
         own_pid = os.getpid()
         loop_count = 0
         while True:
+            if service_spec.pool:
+                try:
+                    exact_shutdown = pool_shutdown.accept(service_name)
+                except Exception:  # pylint: disable=broad-except
+                    # Never enter the destructive cleanup path on a failed
+                    # read of the exact shutdown intent or native state.
+                    logger.exception('Could not verify exact shutdown for %s',
+                                     service_name)
+                else:
+                    if exact_shutdown:
+                        raise exceptions.ServeUserTerminatedError(
+                            'Verified exact idle pool shutdown.')
             _handle_signal(service_name)
             loop_count += 1
             # Periodically check whether we still own the row in DB. If

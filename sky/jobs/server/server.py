@@ -231,6 +231,20 @@ async def pool_down(request: fastapi.Request,
     )
 
 
+@router.post('/pool_down_exact')
+async def pool_down_exact(request: fastapi.Request,
+                          body: payloads.JobsPoolDownExactBody) -> None:
+    await executor.schedule_request_async(
+        request_id=request.state.request_id,
+        request_name=request_names.RequestName.JOBS_POOL_DOWN_EXACT,
+        request_body=body,
+        func=core.pool_down_exact,
+        schedule_type=api_requests.ScheduleType.SHORT,
+        request_cluster_name=common.JOB_CONTROLLER_NAME,
+        auth_user=request.state.auth_user,
+    )
+
+
 @router.post('/pool_status')
 async def pool_status(
         request: fastapi.Request,
