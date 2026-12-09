@@ -1278,11 +1278,13 @@ async def prepare_request_async(
         file_mounts_blob_id=getattr(request_body, 'file_mounts_blob_id', None),
     )
 
+    # A log creation failure (such as ENOSPC) must happen before a PENDING
+    # row is visible, since the request has not reached the execution queue.
+    request.log_path.touch()
     if not await api_requests.create_if_not_exists_async(request):
         raise exceptions.RequestAlreadyExistsError(
             f'Request {request_id} already exists.')
 
-    request.log_path.touch()
     return request
 
 

@@ -1,6 +1,7 @@
 """Unit tests for sky.server.requests.executor module."""
 import asyncio
 import concurrent.futures
+import errno
 import functools
 import os
 import pathlib
@@ -188,6 +189,36 @@ def _make_pending_request(request_id: str) -> requests_lib.Request:
                                 status=requests_lib.RequestStatus.PENDING,
                                 created_at=0.0,
                                 user_id='test-user')
+
+
+@pytest.mark.asyncio
+async def test_log_creation_enospc_does_not_strand_request(isolated_database):
+    request_id = 'log-creation-enospc'
+    request_body = payloads.RequestBody(
+        env_vars={constants.USER_ID_ENV_VAR: 'test-user'})
+    queue = mock.Mock(put_async=mock.AsyncMock())
+    with mock.patch.object(executor, '_get_queue', return_value=queue):
+        with mock.patch.object(pathlib.Path,
+                               'touch',
+                               side_effect=OSError(errno.ENOSPC,
+                                                   'No space left on device')):
+            with pytest.raises(OSError) as error:
+                await executor.schedule_request_async(request_id, 'down',
+                                                      request_body,
+                                                      dummy_entrypoint)
+
+        assert error.value.errno == errno.ENOSPC
+        assert requests_lib.get_request(request_id) is None
+        queue.put_async.assert_not_awaited()
+
+        await executor.schedule_request_async(request_id, 'down', request_body,
+                                              dummy_entrypoint)
+        with pytest.raises(exceptions.RequestAlreadyExistsError):
+            await executor.schedule_request_async(request_id, 'down',
+                                                  request_body,
+                                                  dummy_entrypoint)
+
+    queue.put_async.assert_awaited_once_with((request_id, False, False))
 
 
 @pytest.mark.asyncio
