@@ -1017,6 +1017,21 @@ class GetConfigBody(RequestBody):
     pass
 
 
+class TPUQuotaGetBody(RequestBody):
+    """The request body for getting the TPU quota and its usage."""
+    pass
+
+
+class TPUQuotaUpdateBody(RequestBody):
+    """The request body for replacing the TPU quota file.
+
+    ``expected_sha256`` is the hash of the file the editor loaded; the update
+    is refused if the file has changed since.
+    """
+    content: str
+    expected_sha256: Optional[str] = None
+
+
 class UserPreferredWorkspaceBody(RequestBody):
     """Request body for POST /users/me/workspace.
 

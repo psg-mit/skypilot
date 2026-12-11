@@ -83,6 +83,9 @@ class RequestName(str, enum.Enum):
     WORKSPACES_UPDATE_CONFIG = 'workspaces.update_config'
     WORKSPACES_BATCH_ADD_USERS = 'workspaces.batch_add_users'
     WORKSPACES_BATCH_REMOVE_USERS = 'workspaces.batch_remove_users'
+    # TPU quota requests
+    TPU_QUOTA_GET = 'tpu_quota.get'
+    TPU_QUOTA_UPDATE = 'tpu_quota.update'
     # SSH node pools requests
     SSH_NODE_POOLS_UP = 'ssh_node_pools.up'
     SSH_NODE_POOLS_DOWN = 'ssh_node_pools.down'

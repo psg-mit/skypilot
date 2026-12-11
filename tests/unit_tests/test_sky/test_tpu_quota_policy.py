@@ -150,6 +150,9 @@ def usage(monkeypatch):
         'parked': [],
         'running': [],
         'admitted': [],
+        # zone -> (queued resources listed by GCP,
+        #          {owning cluster on cloud: its requests' states})
+        'queued': {},
         'lock': _FakeLock(),
     }
     monkeypatch.setattr(tpu_quota, '_cluster_records',
@@ -159,16 +162,34 @@ def usage(monkeypatch):
     monkeypatch.setattr(tpu_quota, '_running_requests',
                         lambda: state['running'])
     monkeypatch.setattr(tpu_quota, '_admission_lock', lambda: state['lock'])
+    # Clusters with an active launch request: by default every cluster.
+    state['launching'] = None
+    monkeypatch.setattr(
+        tpu_quota, '_active_launch_clusters',
+        lambda: set(str(c.get('name')) for c in state['clusters'])
+        if state['launching'] is None else state['launching'])
 
-    def record(user, unit, demand, cluster_name, job_name):
-        state['admitted'].append({
+    def zone_queued_resources(zone):
+        value = state['queued'].get(zone, (0, {}))
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+    monkeypatch.setattr(tpu_quota, '_zone_queued_resources',
+                        zone_queued_resources)
+
+    def record(user, unit, demand, cluster_name, job_name, queued=None):
+        entry = {
             'user': user,
             'unit': unit,
             'demand': demand,
             'cluster': cluster_name,
             'job': job_name,
             'locked': state['lock'].held,
-        })
+        }
+        if queued is not None:
+            entry['queued'] = queued
+        state['admitted'].append(entry)
 
     monkeypatch.setattr(tpu_quota, '_record_admission', record)
     return state
@@ -295,13 +316,13 @@ def test_current_usage_from_clusters_and_jobs(usage):
         },
         'bob': {
             'v6e': 6,
-            'v5p': 4
+            'v5p-spot': 4
         },
         'carol': {
             'v5p': 4
         },
     }
-    assert total == {'v5p': 16, 'v6e': 6}
+    assert total == {'v5p': 12, 'v5p-spot': 4, 'v6e': 6}
 
 
 def test_current_usage_reads_accelerators_string(usage):
@@ -812,3 +833,983 @@ def test_job_records_failure_parks_through_admin_policy_utils(
     # No jobs controller: the launch is admitted, not rejected.
     admin_policy_utils.apply(
         task, request_names.AdminPolicyRequestName.CLUSTER_LAUNCH)
+
+
+_SPLIT_LIMITS = {
+    'unit': 'chips',
+    'pool': {
+        'v4': 8,
+        'v4-spot': 12,
+        'v5p': 8,
+    },
+    'per_user': {
+        'default': {
+            'v4': 4,
+            'v4-spot': 4,
+        },
+    },
+}
+
+
+def test_quota_folds_spot_into_family_without_spot_key():
+    quota = tpu_quota.Quota.from_dict(_SPLIT_LIMITS)
+    assert quota.governing_key('v4') == 'v4'
+    assert quota.governing_key('v4-spot') == 'v4-spot'
+    # No v5p-spot key: spot v5p counts against v5p.
+    assert quota.governing_key('v5p-spot') == 'v5p'
+    assert quota.governing_key('v6e') is None
+    assert quota.governing_key('v6e-spot') is None
+    assert quota.fold({
+        'v4': 4,
+        'v4-spot': 8,
+        'v5p': 4,
+        'v5p-spot': 4,
+        'v6e-spot': 8,
+    }) == {
+        'v4': 4,
+        'v4-spot': 8,
+        'v5p': 8,
+    }
+    assert quota.user_limit('bob', 'v4-spot') == 4
+
+
+def test_task_demand_keys_spot_separately():
+    task = sky.Task().set_resources(
+        resources_lib.Resources(cloud=GCP(),
+                                accelerators='tpu-v4-8',
+                                use_spot=True))
+    assert tpu_quota.task_demand(task, 'chips') == {'v4-spot': 4}
+    task = sky.Task().set_resources(
+        resources_lib.Resources(cloud=GCP(), accelerators='tpu-v4-8'))
+    assert tpu_quota.task_demand(task, 'chips') == {'v4': 4}
+
+
+def test_current_usage_keys_spot_clusters_and_jobs(usage):
+    spot = _cluster('alice', {'tpu-v4-8': 1}, name='spot')
+    spot['handle'].launched_resources.use_spot = True
+    usage['clusters'] = [
+        spot,
+        _cluster('alice', {'tpu-v4-8': 1}, name='on-demand'),
+        # A record without a handle names spot in its resources string.
+        {
+            'name': 'bare',
+            'user_name': 'bob',
+            'status': status_lib.ClusterStatus.UP,
+            'num_nodes': 1,
+            'accelerators': '{\'tpu-v4-8\': 1}',
+            'resources_str': '1x GCP([Spot], {\'tpu-v4-8\': 1})',
+        },
+    ]
+    usage['jobs'] = [_job('bob', '1x[tpu-v4-8:1][Spot]')]
+    by_user, total = tpu_quota.current_usage('chips')
+    assert by_user == {
+        'alice': {
+            'v4-spot': 4,
+            'v4': 4
+        },
+        'bob': {
+            'v4-spot': 8
+        },
+    }
+    assert total == {'v4-spot': 12, 'v4': 4}
+
+
+def _v4_cluster(user: str, use_spot: bool, name: str) -> dict:
+    record = _cluster(user, {'tpu-v4-8': 1}, name=name)
+    record['handle'].launched_resources.use_spot = use_spot
+    return record
+
+
+def test_spot_and_on_demand_pools_are_separate(quota_file, usage):
+    quota_file(_SPLIT_LIMITS)
+    # The spot pool (12) is full; the on-demand pool (8) is empty.
+    usage['clusters'] = [
+        _v4_cluster('alice', True, 'a'),
+        _v4_cluster('bob', True, 'b'),
+        _v4_cluster('carol', True, 'c'),
+    ]
+    with pytest.raises(exceptions.ExecutionPausedError) as exc_info:
+        _apply(_request('dave', 'tpu-v4-8', use_spot=True))
+    assert str(exc_info.value).startswith('[tpu-quota v4-spot under-share]')
+    assert 'the pool is full (12/12)' in str(exc_info.value)
+    _apply(_request('dave', 'tpu-v4-8', cluster_name='od'))
+    assert usage['admitted'][-1]['demand'] == {'v4': 4}
+
+
+def test_spot_counts_against_family_without_spot_key(quota_file, usage):
+    quota_file(_SPLIT_LIMITS)
+    # No v5p-spot key: on-demand and spot v5p share the v5p pool of 8.
+    spot = _cluster('alice', {'tpu-v5p-8': 1}, name='spot')
+    spot['handle'].launched_resources.use_spot = True
+    usage['clusters'] = [spot, _cluster('bob', {'tpu-v5p-8': 1}, name='od')]
+    with pytest.raises(exceptions.ExecutionPausedError):
+        _apply(_request('carol', 'tpu-v5p-8', use_spot=True))
+    with pytest.raises(exceptions.ExecutionPausedError):
+        _apply(_request('carol', 'tpu-v5p-8'))
+
+
+def test_spot_borrower_yields_only_to_spot_waiters(quota_file, usage):
+    quota_file(_SPLIT_LIMITS)
+    usage['clusters'] = [_v4_cluster('bob', True, 'b')]
+    usage['parked'] = [_parked('carol-id', '[tpu-quota v4 under-share] ...')]
+    # bob is at his spot share; an on-demand waiter does not make him yield.
+    _apply(_request('bob', 'tpu-v4-8', use_spot=True))
+    usage['parked'] = [
+        _parked('carol-id', '[tpu-quota v4-spot under-share] ...')
+    ]
+    with pytest.raises(exceptions.ExecutionPausedError, match='Yielding'):
+        _apply(_request('bob', 'tpu-v4-8', use_spot=True))
+
+
+_QUEUED_LIMITS = {
+    'unit': 'chips',
+    'pool': {
+        'v4-spot': 1000
+    },
+    'queued_resources': {
+        'default': 3,
+        'europe-west4-a': 5,
+    },
+}
+
+
+def _queued_task(zone=None,
+                 region=None,
+                 queued_resource=True,
+                 num_nodes=1,
+                 candidates=1):
+    """A task stand-in; real Resources would validate the zone against the
+    catalog."""
+    args = {'gcp_queued_resource': True} if queued_resource else {}
+    resources = [
+        SimpleNamespace(accelerators={'tpu-v4-8': 1},
+                        use_spot=True,
+                        zone=zone,
+                        region=region,
+                        accelerator_args=args) for _ in range(candidates)
+    ]
+    return SimpleNamespace(resources=resources, num_nodes=num_nodes, name=None)
+
+
+def _queued_request(user, task, cluster_name=None):
+    request = _request(user, 'tpu-v4-8', cluster_name=cluster_name)
+    request.task = task
+    return request
+
+
+def test_queued_limit_falls_back_to_default():
+    quota = tpu_quota.Quota.from_dict(_QUEUED_LIMITS)
+    assert quota.queued_limit('europe-west4-a') == 5
+    assert quota.queued_limit('us-central2-b') == 3
+    assert tpu_quota.Quota.from_dict(_LIMITS).queued_limit('x') is None
+
+
+def test_task_queued_demand(monkeypatch):
+    assert tpu_quota.task_queued_demand(
+        _queued_task(zone='us-central2-b',
+                     num_nodes=2)) == (['us-central2-b'], 2)
+    assert tpu_quota.task_queued_demand(
+        _queued_task(zone='us-central2-b', queued_resource=False)) is None
+    assert tpu_quota.task_queued_demand(_queued_task()) is None
+    assert tpu_quota.task_queued_demand(
+        _queued_task(zone='us-central2-b', candidates=2)) is None
+
+    from sky import catalog  # pylint: disable=import-outside-toplevel
+
+    def region_zones(acc_name, acc_count, use_spot, clouds=None):
+        del acc_name, acc_count, use_spot, clouds
+        zone = lambda name: SimpleNamespace(name=name)
+        return [
+            SimpleNamespace(
+                name='us-central2',
+                zones=[zone('us-central2-b'),
+                       zone('us-central2-a')]),
+            SimpleNamespace(name='europe-west4',
+                            zones=[zone('europe-west4-a')]),
+        ]
+
+    monkeypatch.setattr(catalog, 'get_region_zones_for_accelerators',
+                        region_zones)
+    assert tpu_quota.task_queued_demand(_queued_task(
+        region='us-central2')) == (['us-central2-a', 'us-central2-b'], 1)
+
+
+def test_parks_when_zone_queue_is_full(quota_file, usage):
+    quota_file(_QUEUED_LIMITS)
+    usage['queued']['us-central2-b'] = (3, {})
+    with pytest.raises(exceptions.ExecutionPausedError) as exc_info:
+        _apply(_queued_request('bob', _queued_task(zone='us-central2-b')))
+    message = str(exc_info.value)
+    assert message.startswith('[tpu-quota queued:us-central2-b under-share] '
+                              '[tpu-quota queued-resources]')
+    assert 'us-central2-b: bob at 0/-, zone at 3/3' in message
+    assert not usage['admitted']
+    # A parked queued-resource request does not make borrowers yield.
+    assert not tpu_quota.under_share_waiters('v4-spot', 'other')
+
+
+def test_admits_and_reserves_when_zone_has_room(quota_file, usage):
+    quota_file(_QUEUED_LIMITS)
+    usage['queued']['us-central2-b'] = (2, {})
+    _apply(
+        _queued_request('bob',
+                        _queued_task(zone='us-central2-b'),
+                        cluster_name='w1'))
+    assert usage['admitted'][-1]['queued'] == {
+        'zone': 'us-central2-b',
+        'count': 1
+    }
+    assert usage['admitted'][-1]['demand'] == {'v4-spot': 4}
+    # Two nodes need two requests, which do not fit.
+    with pytest.raises(exceptions.ExecutionPausedError):
+        _apply(
+            _queued_request('bob',
+                            _queued_task(zone='us-central2-b', num_nodes=2)))
+
+
+def test_queue_cap_applies_to_ungoverned_families(quota_file, usage):
+    quota_file({'unit': 'chips', 'queued_resources': {'default': 1}})
+    usage['queued']['us-central2-b'] = (1, {})
+    with pytest.raises(exceptions.ExecutionPausedError):
+        _apply(_queued_request('bob', _queued_task(zone='us-central2-b')))
+
+
+def test_admits_when_any_candidate_zone_has_room(quota_file, usage):
+    quota_file(_QUEUED_LIMITS)
+    usage['queued']['us-central2-a'] = (3, {})
+    usage['queued']['us-central2-b'] = (0, {})
+    task = _queued_task(zone='us-central2-a')
+    task.resources[0].zone = None
+    with mock.patch.object(tpu_quota,
+                           'task_queued_demand',
+                           return_value=(['us-central2-a',
+                                          'us-central2-b'], 1)):
+        _apply(_queued_request('bob', task, cluster_name='w1'))
+    # The zone is not known, so nothing is reserved.
+    assert 'queued' not in usage['admitted'][-1]
+
+
+def test_ungoverned_zone_is_not_gated(quota_file, usage):
+    quota_file({
+        'unit': 'chips',
+        'pool': {
+            'v4-spot': 1000
+        },
+        'queued_resources': {
+            'europe-west4-a': 1
+        },
+    })
+    usage['queued']['us-central2-b'] = (500, {})
+    _apply(_queued_request('bob', _queued_task(zone='us-central2-b')))
+    assert 'queued' not in usage['admitted'][-1]
+
+
+def test_listing_failure_parks(quota_file, usage):
+    quota_file(_QUEUED_LIMITS)
+    usage['queued']['us-central2-b'] = RuntimeError('unreachable')
+    with pytest.raises(exceptions.ExecutionPausedError,
+                       match='Failed to list the queued resources'):
+        _apply(_queued_request('bob', _queued_task(zone='us-central2-b')))
+
+
+def test_queued_usage_counts_unlisted_reservations(usage):
+    listed = _cluster('bob', {'tpu-v4-8': 1}, name='listed')
+    listed['handle'].cluster_name_on_cloud = 'listed-abcd'
+    unlisted = _cluster('bob', {'tpu-v4-8': 1},
+                        name='unlisted',
+                        status=status_lib.ClusterStatus.INIT)
+    unlisted['handle'].cluster_name_on_cloud = 'unlisted-abcd'
+    unlisted['handle'].launched_resources.zone = 'us-central2-b'
+    unlisted['handle'].launched_resources.accelerator_args = {
+        'gcp_queued_resource': True
+    }
+    usage['clusters'] = [listed, unlisted]
+    usage['queued']['us-central2-b'] = (4, {
+        'listed-abcd': ['ACTIVE'],
+        'orphan-1234': ['WAITING_FOR_RESOURCES'] * 3
+    })
+
+    def running(request_id, cluster, zone='us-central2-b'):
+        request = _running(request_id,
+                           user='bob',
+                           demand={'v4-spot': 4},
+                           cluster=cluster)
+        reservation = json.loads(
+            request.status_msg[len('[tpu-quota admitted] '):])
+        reservation['queued'] = {'zone': zone, 'count': 1}
+        request.status_msg = f'[tpu-quota admitted] {json.dumps(reservation)}'
+        return request
+
+    usage['running'] = [
+        # Its queued resource is listed: GCP's count includes it.
+        running('r1', 'listed'),
+        # Its cluster exists but has no queued resource listed yet: the
+        # cluster counts it, not the reservation.
+        running('r2', 'unlisted'),
+        # Its cluster is not visible yet.
+        running('r3', 'not-yet'),
+        # Another zone.
+        running('r4', 'elsewhere', zone='europe-west4-a'),
+    ]
+    # 4 listed (1 of bob's, 3 orphaned) + bob's 2 unlisted reservations.
+    assert tpu_quota.queued_usage('us-central2-b') == (6, {'bob': 3})
+
+
+def test_zone_queued_resources_counts_every_request(monkeypatch):
+    pages = [{
+        'queuedResources': [
+            {
+                'state': {
+                    'state': 'ACTIVE'
+                },
+                'tpu': {
+                    'nodeSpec': [{
+                        'node': {
+                            'labels': {
+                                'ray-cluster-name': 'a-1'
+                            }
+                        }
+                    }]
+                }
+            },
+            {
+                'tpu': {
+                    'nodeSpec': [{
+                        'node': {}
+                    }]
+                }
+            },
+        ]
+    }, {
+        'queuedResources': [{
+            'tpu': {
+                'nodeSpec': [{
+                    'node': {
+                        'labels': {
+                            'ray-cluster-name': 'b-2'
+                        }
+                    }
+                }]
+            }
+        }]
+    }]
+    requests = [mock.MagicMock(), mock.MagicMock()]
+    for request, page in zip(requests, pages):
+        request.execute.return_value = page
+    queued_resources = mock.MagicMock()
+    queued_resources.list.return_value = requests[0]
+    queued_resources.list_next.side_effect = [requests[1], None]
+    resource = mock.MagicMock()
+    resource.projects.return_value.locations.return_value.queuedResources.\
+        return_value = queued_resources
+    # pylint: disable=import-outside-toplevel
+    from sky.provision.gcp import instance_utils
+    monkeypatch.setattr(instance_utils.GCPTPUVMInstance, 'load_resource',
+                        lambda: resource)
+    monkeypatch.setattr(GCP, 'get_project_id', lambda *a, **k: 'proj')
+    assert tpu_quota._zone_queued_resources(  # pylint: disable=protected-access
+        'us-central2-b') == (3, {
+            'a-1': ['ACTIVE'],
+            'b-2': ['']
+        })
+    queued_resources.list.assert_called_once_with(
+        parent='projects/proj/locations/us-central2-b')
+
+
+_PER_USER_QUEUED_LIMITS = {
+    'unit': 'chips',
+    'queued_resources': {
+        'default': 10,
+    },
+    'per_user_queued_resources': {
+        'default': {
+            'default': 2,
+            'europe-west4-a': 5,
+        },
+        'alice': {
+            'default': 4,
+        },
+    },
+}
+
+
+def test_queued_user_limit_fallbacks():
+    quota = tpu_quota.Quota.from_dict(_PER_USER_QUEUED_LIMITS)
+    assert quota.queued_user_limit('bob', 'us-central2-b') == 2
+    assert quota.queued_user_limit('bob', 'europe-west4-a') == 5
+    # alice's own default wins over the default entry's zone key.
+    assert quota.queued_user_limit('alice', 'europe-west4-a') == 4
+    assert tpu_quota.Quota.from_dict(_QUEUED_LIMITS).queued_user_limit(
+        'bob', 'us-central2-b') is None
+    assert tpu_quota.Quota.from_dict({
+        'per_user_queued_resources': {
+            'default': {
+                'default': 1
+            }
+        }
+    }).governs_queued_resources
+    assert not quota.reclaim_queued_resources
+    assert tpu_quota.Quota.from_dict({
+        'reclaim_queued_resources': True
+    }).reclaim_queued_resources
+    with pytest.raises(ValueError, match='true or false'):
+        tpu_quota.Quota.from_dict({'reclaim_queued_resources': 'yes'})
+
+
+def _owned(name, user, name_on_cloud):
+    record = _cluster(user, {'tpu-v4-8': 1}, name=name)
+    record['handle'].cluster_name_on_cloud = name_on_cloud
+    return record
+
+
+def _waiting(n=1):
+    return ['WAITING_FOR_RESOURCES'] * n
+
+
+def test_queued_snapshot_lists_holdings(usage):
+    usage['clusters'] = [
+        _owned('w1', 'bob', 'w1-abcd'),
+        _owned('w2', 'alice', 'w2-abcd'),
+    ]
+    usage['queued']['us-central2-b'] = (4, {
+        'w1-abcd': ['ACTIVE'],
+        'w2-abcd': _waiting(2),
+        'orphan': _waiting(),
+    })
+    used, by_user, holdings = tpu_quota.queued_snapshot('us-central2-b')
+    assert used == 4
+    assert by_user == {'bob': 1, 'alice': 2}
+    assert sorted((h.user, h.cluster, h.active) for h in holdings) == [
+        ('alice', 'w2', False),
+        ('bob', 'w1', True),
+    ]
+
+
+def test_user_over_share_borrows_while_zone_has_room(quota_file, usage):
+    quota_file(_PER_USER_QUEUED_LIMITS)
+    usage['clusters'] = [
+        _owned('w1', 'bob', 'w1-abcd'),
+        _owned('w2', 'bob', 'w2-abcd'),
+    ]
+    usage['queued']['us-central2-b'] = (3, {
+        'w1-abcd': _waiting(),
+        'w2-abcd': _waiting(),
+        'orphan': _waiting(),
+    })
+    _apply(
+        _queued_request('bob',
+                        _queued_task(zone='us-central2-b'),
+                        cluster_name='w3'))
+    assert usage['admitted'][-1]['queued'] == {
+        'zone': 'us-central2-b',
+        'count': 1
+    }
+
+
+def test_borrower_yields_to_waiter_within_share(quota_file, usage):
+    quota_file(_PER_USER_QUEUED_LIMITS)
+    usage['clusters'] = [_owned('w1', 'bob', 'w1-abcd')]
+    usage['queued']['us-central2-b'] = (2, {'w1-abcd': _waiting(2)})
+    usage['parked'] = [
+        _parked('carol-id', '[tpu-quota queued:us-central2-b under-share] ...'),
+    ]
+    with pytest.raises(exceptions.ExecutionPausedError) as exc_info:
+        _apply(_queued_request('bob', _queued_task(zone='us-central2-b')))
+    message = str(exc_info.value)
+    assert message.startswith('[tpu-quota queued:us-central2-b over-share]')
+    assert 'users within their share wait for this zone' in message
+    # A waiter for another zone does not make bob yield.
+    usage['parked'] = [
+        _parked('carol-id',
+                '[tpu-quota queued:europe-west4-a under-share] ...'),
+    ]
+    _apply(_queued_request('bob', _queued_task(zone='us-central2-b')))
+
+
+def test_reservations_count_against_user_share(quota_file, usage):
+    quota_file(_PER_USER_QUEUED_LIMITS)
+    request = _running('r1', user='bob', demand={}, cluster='w9')
+    reservation = json.loads(request.status_msg[len('[tpu-quota admitted] '):])
+    reservation['queued'] = {'zone': 'us-central2-b', 'count': 2}
+    request.status_msg = f'[tpu-quota admitted] {json.dumps(reservation)}'
+    usage['running'] = [request]
+    usage['parked'] = [
+        _parked('carol-id', '[tpu-quota queued:us-central2-b under-share] ...'),
+    ]
+    with pytest.raises(exceptions.ExecutionPausedError,
+                       match='bob at 2/2, zone at 2/10'):
+        _apply(_queued_request('bob', _queued_task(zone='us-central2-b')))
+
+
+@pytest.fixture
+def reclaims(monkeypatch):
+    calls = []
+
+    def reclaim(zone, needed, holdings, by_user, share_of, for_user,
+                job_records):
+        calls.append({
+            'zone': zone,
+            'needed': needed,
+            'holdings': sorted(h.cluster for h in holdings),
+            'by_user': by_user,
+            'bob_share': share_of('bob'),
+            'for_user': for_user,
+        })
+        return needed
+
+    monkeypatch.setattr(tpu_quota, 'reclaim_queued', reclaim)
+    return calls
+
+
+def test_waiter_within_share_reclaims_when_zone_full(quota_file, usage,
+                                                     reclaims):
+    quota_file({**_PER_USER_QUEUED_LIMITS, 'reclaim_queued_resources': True})
+    usage['clusters'] = [_owned('w1', 'bob', 'w1-abcd')]
+    usage['queued']['us-central2-b'] = (10, {
+        'w1-abcd': _waiting(4),
+        'orphan': _waiting(6)
+    })
+    with pytest.raises(exceptions.ExecutionPausedError) as exc_info:
+        _apply(_queued_request('carol', _queued_task(zone='us-central2-b')))
+    message = str(exc_info.value)
+    assert message.startswith('[tpu-quota queued:us-central2-b under-share]')
+    assert 'reclaiming 1 borrowed request(s) in us-central2-b' in message
+    assert reclaims == [{
+        'zone': 'us-central2-b',
+        'needed': 1,
+        'holdings': ['w1'],
+        'by_user': {
+            'bob': 4
+        },
+        'bob_share': 2,
+        'for_user': 'carol',
+    }]
+    assert not usage['admitted']
+
+
+def test_no_reclaim_when_disabled_or_over_share(quota_file, usage, reclaims):
+    quota_file(_PER_USER_QUEUED_LIMITS)
+    usage['clusters'] = [_owned('w1', 'bob', 'w1-abcd')]
+    usage['queued']['us-central2-b'] = (10, {'w1-abcd': _waiting(10)})
+    with pytest.raises(exceptions.ExecutionPausedError):
+        _apply(_queued_request('carol', _queued_task(zone='us-central2-b')))
+    assert not reclaims
+    # bob is over his share, so a full zone does not reclaim for him.
+    quota_file({**_PER_USER_QUEUED_LIMITS, 'reclaim_queued_resources': True})
+    with pytest.raises(exceptions.ExecutionPausedError,
+                       match='queued:us-central2-b over-share'):
+        _apply(_queued_request('bob', _queued_task(zone='us-central2-b')))
+    assert not reclaims
+
+
+def test_share_alone_gates_zone_without_zone_cap(quota_file, usage):
+    quota_file({
+        'unit': 'chips',
+        'per_user_queued_resources': {
+            'default': {
+                'default': 1
+            }
+        },
+    })
+    usage['clusters'] = [_owned('w1', 'bob', 'w1-abcd')]
+    usage['queued']['us-central2-b'] = (40, {'w1-abcd': _waiting()})
+    # No zone cap: bob borrows freely unless someone within their share waits.
+    _apply(_queued_request('bob', _queued_task(zone='us-central2-b')))
+    usage['parked'] = [
+        _parked('carol-id', '[tpu-quota queued:us-central2-b under-share] ...'),
+    ]
+    with pytest.raises(exceptions.ExecutionPausedError,
+                       match='bob at 1/1, zone at 40/-'):
+        _apply(_queued_request('bob', _queued_task(zone='us-central2-b')))
+
+
+def test_unavailable_zone_is_not_gated(quota_file, usage):
+    quota_file(_QUEUED_LIMITS)
+    error = RuntimeError('Location us-central1-b is not found or access is '
+                         'unauthorized.')
+    error.resp = SimpleNamespace(status=403)
+    usage['queued']['us-central2-b'] = error
+    _apply(
+        _queued_request('bob',
+                        _queued_task(zone='us-central2-b'),
+                        cluster_name='w1'))
+    assert 'queued' not in usage['admitted'][-1]
+    # Any other listing failure still parks.
+    error.resp = SimpleNamespace(status=500)
+    with pytest.raises(exceptions.ExecutionPausedError,
+                       match='Failed to list the queued resources'):
+        _apply(_queued_request('bob', _queued_task(zone='us-central2-b')))
+
+
+def test_job_cluster_launch_is_gated_on_queued_resources_only(
+        quota_file, usage):
+    quota_file({
+        **_PER_USER_QUEUED_LIMITS, 'pool': {
+            'v4-spot': 4
+        },
+        'per_user': {
+            'default': {
+                'v4-spot': 4
+            }
+        }
+    })
+    usage['clusters'] = [_owned('w1', 'bob', 'w1-abcd')]
+    usage['queued']['us-central2-b'] = (10, {'w1-abcd': _waiting(10)})
+    launch_cluster = request_names.AdminPolicyRequestName.JOBS_LAUNCH_CLUSTER
+    request = _queued_request('bob', _queued_task(zone='us-central2-b'))
+    request.request_name = launch_cluster
+    # The zone is full: a job's cluster launch (a job back from a reclaim or
+    # a preemption) waits like any other launch.
+    with pytest.raises(exceptions.ExecutionPausedError, match='zone at 10/10'):
+        _apply(request)
+    # With room, it is admitted without being gated on TPU shares, though
+    # bob's v4-spot share is already in use: the job's submission was gated.
+    usage['queued']['us-central2-b'] = (1, {'w1-abcd': _waiting()})
+    usage['clusters'].append(_cluster('bob', {'tpu-v4-8': 1}, name='w2'))
+    usage['clusters'][-1]['handle'].launched_resources.use_spot = True
+    _apply(request)
+    assert usage['admitted'][-1]['demand'] == {}
+    # A job's submission is not gated on queued resources.
+    request.request_name = request_names.AdminPolicyRequestName.JOBS_LAUNCH
+    usage['queued']['us-central2-b'] = (10, {'w1-abcd': _waiting(10)})
+    with pytest.raises(exceptions.ExecutionPausedError, match='v4-spot'):
+        _apply(request)
+
+
+def test_launching_cluster_counts_before_gcp_lists_it(usage):
+    """A launch waiting for TPU capacity is not RUNNING and carries no
+    reservation, and GCP lists its request a while after creating it: its
+    cluster counts it meanwhile."""
+    waiting = _owned('c1', 'carol', 'c1-abcd')
+    waiting['status'] = status_lib.ClusterStatus.INIT
+    waiting['num_nodes'] = 2
+    waiting['handle'].launched_resources.zone = 'us-central2-b'
+    waiting['handle'].launched_resources.accelerator_args = {
+        'gcp_queued_resource': True
+    }
+    elsewhere = _owned('c2', 'carol', 'c2-abcd')
+    elsewhere['handle'].launched_resources.zone = 'europe-west4-a'
+    elsewhere['handle'].launched_resources.accelerator_args = {
+        'gcp_queued_resource': True
+    }
+    not_queued = _owned('c3', 'carol', 'c3-abcd')
+    not_queued['handle'].launched_resources.zone = 'us-central2-b'
+    not_queued['handle'].launched_resources.accelerator_args = {}
+    usage['clusters'] = [waiting, elsewhere, not_queued]
+    usage['queued']['us-central2-b'] = (5, {'other': _waiting(5)})
+    used, by_user, holdings = tpu_quota.queued_snapshot('us-central2-b')
+    assert used == 7
+    assert by_user == {'carol': 2}
+    assert [(h.cluster, h.states, h.active) for h in holdings
+           ] == [('c1', ['PENDING', 'PENDING'], False)]
+    # Once GCP lists it, it counts once.
+    usage['queued']['us-central2-b'] = (7, {
+        'other': _waiting(5),
+        'c1-abcd': _waiting(2)
+    })
+    assert tpu_quota.queued_snapshot('us-central2-b')[:2] == (7, {'carol': 2})
+
+
+def _launching(name, user, zone='us-central2-b'):
+    record = _owned(name, user, f'{name}-abcd')
+    record['status'] = status_lib.ClusterStatus.INIT
+    record['handle'].launched_resources.zone = zone
+    record['handle'].launched_resources.accelerator_args = {
+        'gcp_queued_resource': True
+    }
+    return record
+
+
+def test_relaunch_does_not_count_its_own_cluster(quota_file, usage):
+    quota_file(_PER_USER_QUEUED_LIMITS)
+    # alice's job cluster lost its request (a reclaim or a preemption) and
+    # its record is back in INIT while the controller relaunches it.
+    usage['clusters'] = [_launching('j1', 'alice')]
+    usage['queued']['us-central2-b'] = (9, {'other': _waiting(9)})
+    _apply(
+        _queued_request('alice',
+                        _queued_task(zone='us-central2-b'),
+                        cluster_name='j1'))
+    assert usage['admitted'][-1]['queued'] == {
+        'zone': 'us-central2-b',
+        'count': 1
+    }
+    # Another launch still counts j1's pending request.
+    with pytest.raises(exceptions.ExecutionPausedError, match='zone at 10/10'):
+        _apply(
+            _queued_request('bob',
+                            _queued_task(zone='us-central2-b'),
+                            cluster_name='b1'))
+
+
+def test_launch_on_cluster_holding_requests_is_not_gated(quota_file, usage):
+    quota_file(_PER_USER_QUEUED_LIMITS)
+    usage['clusters'] = [_owned('w1', 'bob', 'w1-abcd')]
+    usage['queued']['us-central2-b'] = (10, {'w1-abcd': ['ACTIVE']})
+    # `sky launch` on bob's cluster that is up: no new request.
+    _apply(
+        _queued_request('bob',
+                        _queued_task(zone='us-central2-b'),
+                        cluster_name='w1'))
+    assert 'queued' not in usage['admitted'][-1]
+
+
+def test_stale_init_record_without_active_launch_is_not_counted(usage):
+    stale = _launching('j1', 'alice')
+    live = _launching('j2', 'alice')
+    usage['clusters'] = [stale, live]
+    usage['launching'] = {'j2'}
+    usage['queued']['us-central2-b'] = (3, {'other': _waiting(3)})
+    used, by_user, holdings = tpu_quota.queued_snapshot('us-central2-b')
+    assert (used, by_user) == (4, {'alice': 1})
+    assert [h.cluster for h in holdings] == ['j2']
+
+
+def test_request_db_names_match_what_the_executor_stores():
+    """The filters must use the stored names, which carry the 'sky.' prefix:
+    with the bare names, no parked or running request was ever found."""
+    assert tpu_quota._GATED_REQUEST_DB_NAMES == (
+        'sky.launch',  # pylint: disable=protected-access
+        'sky.jobs.launch')
+
+
+# ====== Reclaiming borrowed queued-resource requests ======
+H = tpu_quota.Holding
+WAIT = 'WAITING_FOR_RESOURCES'
+
+
+@pytest.fixture
+def reclaims_file(tmp_path, monkeypatch):
+    path = tmp_path / 'reclaims.json'
+    monkeypatch.setattr(tpu_quota, 'RECLAIMS_FILE', str(path))
+    return path
+
+
+def _all(holding):
+    return tpu_quota.Victim(holding, tpu_quota.KIND_POOL_WORKER, 'p', 1)
+
+
+def _shares(**shares):
+    return lambda user: shares.get(user)
+
+
+def test_holding_active():
+    assert H('a', 'c', 'c-x', [WAIT, 'ACTIVE']).active
+    assert not H('a', 'c', 'c-x', [WAIT]).active
+
+
+def test_choose_victims_waiting_before_running_most_over_first():
+    holdings = [
+        H('bob', 'b-run', 'x', ['ACTIVE']),
+        H('bob', 'b-wait', 'x', [WAIT]),
+        H('dave', 'd-wait', 'x', [WAIT]),
+        H('dave', 'd-run', 'x', ['ACTIVE']),
+        H('carol', 'c-wait', 'x', [WAIT]),
+    ]
+    by_user = {'bob': 5, 'dave': 3, 'carol': 2, 'erin': 9}
+    victims = tpu_quota.choose_victims(holdings, by_user,
+                                       _shares(bob=2, dave=2, carol=2), 3,
+                                       'erin', [], _all)
+    # bob is 3 over, dave 1 over, carol at her share; erin is the waiter.
+    assert [v.holding.cluster for v in victims] == ['b-wait', 'b-run', 'd-wait']
+
+
+def test_choose_victims_never_below_share():
+    holdings = [
+        H('bob', 'b1', 'x', [WAIT]),
+        H('bob', 'b2', 'x', [WAIT]),
+        H('bob', 'big', 'x', [WAIT, WAIT]),
+    ]
+    victims = tpu_quota.choose_victims(holdings, {'bob': 4}, _shares(bob=3), 5,
+                                       'carol', [], _all)
+    # bob is 1 over: one single-request cluster goes, never the 2-request one.
+    assert [v.holding.cluster for v in victims] == ['b1']
+
+
+def test_choose_victims_skips_unclassified_excluded_and_unshared():
+    holdings = [
+        H('bob', 'plain', 'x', [WAIT]),
+        H('bob', 'pending', 'x', [WAIT]),
+        H('bob', 'worker', 'x', [WAIT]),
+        H('nocap', 'n1', 'x', [WAIT]),
+    ]
+
+    def classify(holding):
+        return None if holding.cluster == 'plain' else _all(holding)
+
+    victims = tpu_quota.choose_victims(holdings, {
+        'bob': 9,
+        'nocap': 9
+    }, _shares(bob=1), 5, 'carol', ['pending'], classify)
+    assert [v.holding.cluster for v in victims] == ['worker']
+
+
+def test_classifier(monkeypatch):
+    monkeypatch.setattr(tpu_quota, '_pool_workers',
+                        lambda: {'ellie-v4-spot-7': ('ellie-v4-spot', 7)})
+    classify = tpu_quota.victim_classifier([
+        {
+            'current_cluster_name': 'job-12',
+            'pool': None
+        },
+        {
+            'current_cluster_name': 'pooled-job',
+            'pool': 'ellie-v4-spot'
+        },
+    ])
+    worker = classify(H('bob', 'ellie-v4-spot-7', 'x', [WAIT]))
+    assert (worker.kind, worker.pool, worker.replica_id) == ('pool-worker',
+                                                             'ellie-v4-spot', 7)
+    assert classify(H('bob', 'job-12', 'x', [WAIT])).kind == 'job-cluster'
+    # Any other cluster, such as one from `sky launch`, is reclaimable too.
+    assert classify(H('bob', 'pooled-job', 'x', [WAIT])).kind == 'cluster'
+    assert classify(H('bob', 'my-dev-box', 'x', [WAIT])).kind == 'cluster'
+
+
+def test_terminate_dispatch(monkeypatch):
+    calls = []
+    monkeypatch.setattr(tpu_quota, '_terminate_pool_worker',
+                        lambda pool, rid: calls.append(('pool', pool, rid)))
+    monkeypatch.setattr(tpu_quota, '_terminate_cluster',
+                        lambda cluster: calls.append(('cluster', cluster)))
+    tpu_quota.terminate_victim(
+        tpu_quota.Victim(H('b', 'w', 'x', [WAIT]), 'pool-worker', 'p', 3))
+    tpu_quota.terminate_victim(
+        tpu_quota.Victim(H('b', 'j', 'x', [WAIT]), 'job-cluster'))
+    tpu_quota.terminate_victim(
+        tpu_quota.Victim(H('b', 'c', 'x', [WAIT]), 'cluster'))
+    assert calls == [('pool', 'p', 3), ('cluster', 'j'), ('cluster', 'c')]
+
+
+def test_terminate_pool_worker_posts_to_controller(monkeypatch):
+    # pylint: disable=import-outside-toplevel
+    from sky.serve import serve_state
+    from sky.serve import serve_utils
+    monkeypatch.setattr(serve_state, 'get_service_from_name',
+                        lambda name: {'controller_port': 20002})
+    post = mock.MagicMock(
+        return_value=SimpleNamespace(status_code=200, text='ok'))
+    monkeypatch.setattr(serve_utils, '_post_to_controller_with_retry', post)
+    tpu_quota._terminate_pool_worker('pool', 4)  # pylint: disable=protected-access
+    post.assert_called_once_with('pool',
+                                 20002,
+                                 '/controller/terminate_replica',
+                                 json={
+                                     'replica_id': 4,
+                                     'purge': False
+                                 })
+    post.return_value = SimpleNamespace(status_code=409, text='in use')
+    with pytest.raises(RuntimeError, match='refused'):
+        tpu_quota._terminate_pool_worker('pool', 4)  # pylint: disable=protected-access
+
+
+def test_terminate_cluster_submits_down_in_background(monkeypatch):
+    # pylint: disable=import-outside-toplevel
+    from sky.client import sdk
+    calls = []
+    monkeypatch.setattr(sdk, 'down', lambda cluster: calls.append(
+        ('down', cluster)) or 'r1')
+    monkeypatch.setattr(sdk, 'stream_and_get', lambda request_id: calls.append(
+        ('wait', request_id)))
+    started = []
+
+    class FakeThread:
+
+        def __init__(self, target, name, daemon):
+            del daemon
+            self.target = target
+            started.append(name)
+
+        def start(self):
+            self.target()
+
+    monkeypatch.setattr(tpu_quota.threading, 'Thread', FakeThread)
+    tpu_quota._terminate_cluster('job-12')  # pylint: disable=protected-access
+    assert started == ['tpu-reclaim-job-12']
+    assert calls == [('down', 'job-12'), ('wait', 'r1')]
+
+    # A failed teardown is logged, not raised into the policy.
+    def down(cluster):
+        raise RuntimeError('server unreachable')
+
+    monkeypatch.setattr(sdk, 'down', down)
+    tpu_quota._terminate_cluster('job-13')  # pylint: disable=protected-access
+
+
+def test_reclaim_records_and_dedupes(reclaims_file, monkeypatch):
+    terminated = []
+    monkeypatch.setattr(tpu_quota, 'terminate_victim',
+                        lambda v: terminated.append(v.holding.cluster))
+    monkeypatch.setattr(tpu_quota, 'victim_classifier', lambda jobs: _all)
+    monkeypatch.setattr(tpu_quota.time, 'time', lambda: 1000.0)
+    holdings = [H('bob', 'b1', 'x', [WAIT]), H('bob', 'b2', 'x', [WAIT])]
+    by_user = {'bob': 4}
+    assert tpu_quota.reclaim_queued('z', 1, holdings, by_user, _shares(bob=2),
+                                    'carol', []) == 1
+    assert terminated == ['b1']
+    record = json.loads(reclaims_file.read_text())
+    assert record['b1']['zone'] == 'z'
+    assert record['b1']['for_user'] == 'carol'
+    assert record['b1']['count'] == 1
+    # The retry sees b1 in flight and starts nothing new for the same need.
+    assert tpu_quota.reclaim_queued('z', 1, holdings, by_user, _shares(bob=2),
+                                    'carol', []) == 1
+    assert terminated == ['b1']
+    # A larger need reclaims only the difference, never b1 again.
+    assert tpu_quota.reclaim_queued('z', 2, holdings, by_user, _shares(bob=2),
+                                    'carol', []) == 2
+    assert terminated == ['b1', 'b2']
+
+
+def test_reclaim_failure_is_not_recorded(reclaims_file, monkeypatch):
+
+    def terminate(victim):
+        raise RuntimeError('controller down')
+
+    monkeypatch.setattr(tpu_quota, 'terminate_victim', terminate)
+    monkeypatch.setattr(tpu_quota, 'victim_classifier', lambda jobs: _all)
+    assert tpu_quota.reclaim_queued('z', 1,
+                                    [H('bob', 'b1', 'x', [WAIT])], {'bob': 4},
+                                    _shares(bob=2), 'carol', []) == 0
+    assert not reclaims_file.exists()
+
+
+def test_in_flight_prunes_finished_and_timed_out(reclaims_file):
+    reclaims_file.write_text(
+        json.dumps({
+            'gone': {
+                'zone': 'z',
+                'started_at': 900,
+                'count': 1
+            },
+            'old': {
+                'zone': 'z',
+                'started_at': 0,
+                'count': 1
+            },
+            'live': {
+                'zone': 'z',
+                'started_at': 900,
+                'count': 2
+            },
+            'other-zone': {
+                'zone': 'y',
+                'started_at': 0,
+                'count': 1
+            },
+        }))
+    holdings = [H('bob', 'old', 'x', [WAIT]), H('bob', 'live', 'x', [WAIT])]
+    pending = tpu_quota.reclaims_in_flight(
+        'z', holdings, tpu_quota.RECLAIM_TIMEOUT_SECONDS + 100)
+    assert list(pending) == ['live']
+    # Another zone's records are kept untouched.
+    assert sorted(json.loads(
+        reclaims_file.read_text())) == ['live', 'other-zone']
+
+
+def test_load_reclaims_tolerates_bad_file(reclaims_file):
+    assert tpu_quota.load_reclaims() == {}
+    reclaims_file.write_text('{')
+    assert tpu_quota.load_reclaims() == {}
+    reclaims_file.write_text('[]')
+    assert tpu_quota.load_reclaims() == {}

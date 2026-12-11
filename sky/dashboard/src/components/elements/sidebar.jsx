@@ -26,7 +26,7 @@ import {
   PieChartIcon,
   RepeatIcon,
 } from '@/components/elements/icons';
-import { Settings, User, Clock, FileCode, Activity } from 'lucide-react';
+import { Settings, User, Clock, FileCode, Activity, Gauge } from 'lucide-react';
 
 // Map icon names to icon components for plugin nav links
 const ICON_MAP = {
@@ -569,6 +569,15 @@ export function TopBar() {
                 <span>Volumes</span>
               </Link>
 
+              <Link
+                href="/quotas"
+                className={getLinkClasses('/quotas')}
+                prefetch={false}
+              >
+                <Gauge className="w-4 h-4" />
+                <span>Quotas</span>
+              </Link>
+
               <div className="border-l border-gray-200 h-6 mx-1"></div>
 
               <Link
@@ -841,6 +850,20 @@ export function TopBar() {
                 >
                   <VolumeIcon className="w-5 h-5 mr-3" />
                   Volumes
+                </Link>
+
+                <Link
+                  href="/quotas"
+                  className={`flex items-center px-4 py-3 text-sm font-medium rounded-md transition-colors ${
+                    isActivePath('/quotas')
+                      ? 'bg-blue-50 text-blue-600'
+                      : 'text-gray-700 hover:bg-gray-100 hover:text-blue-600'
+                  }`}
+                  onClick={toggleMobileSidebar}
+                  prefetch={false}
+                >
+                  <Gauge className="w-5 h-5 mr-3" />
+                  Quotas
                 </Link>
 
                 <div className="border-t border-gray-200 my-4"></div>
