@@ -14,11 +14,15 @@ the file changes the quota without restarting the API server:
     # ~/.sky/tpu_quota.yaml (or $SKYPILOT_TPU_QUOTA_FILE)
     unit: chips          # or slices
     pool:                # lab-wide limits per TPU family
-      v5p: 48
-      v6e: 32
+      v5p: 48            # on-demand v5p
+      v5p-spot: 96       # spot v5p
+      v6e: 32            # v6e, spot and on-demand together
     per_user:
-      default: {v5p: 16, v6e: 8}
+      default: {v5p: 16, v5p-spot: 32, v6e: 8}
       alice: {v5p: 32}   # overrides for one user, by SkyPilot user name
+    queued_resources:    # TPU API queued-resource requests per zone
+      default: 50
+      europe-west4-a: 200
 
 Families are the version token of the accelerator name: ``tpu-v5p-8`` is
 ``v5p``, ``tpu-v5litepod-4`` is ``v5litepod``, ``tpu-v6e-8`` is ``v6e``.
@@ -27,6 +31,24 @@ A multi-host slice of the Compute Engine API is ``tpu-v5p-8`` on each of its
 with ``unit: chips`` it counts its chips like any other slice.
 A family missing from ``pool`` is not governed. A family in ``pool`` but
 missing from a user's limits and from ``default`` is limited by the pool only.
+
+Spot and on-demand capacity are separate GCP quotas, so a family can carry a
+second key with the ``-spot`` suffix. When ``<family>-spot`` is in ``pool``,
+spot slices of that family count against it and on-demand slices against
+``<family>``; when it is not, spot and on-demand slices both count against
+``<family>``. A ``-spot`` key resolves through ``per_user`` the same way as a
+family.
+
+``queued_resources`` caps the TPU API queued-resource requests per zone.
+GCP limits every request in a zone, waiting or active, spot or on-demand, so
+the usage is read from the TPU API's own list of the zone's requests rather
+than from SkyPilot's state, and it includes requests that no live cluster
+owns. ``default`` applies to a zone with no key of its own; a zone with
+neither is not governed. Only a launch whose resources set
+``accelerator_args.gcp_queued_resource`` requests one, one per node. A launch
+names its zone, or a region whose TPU zones the catalog lists; it is parked
+only when every candidate zone is full, and a launch with no zone or region,
+or with several candidate resources, is not gated by this cap.
 
 Usage is counted from the clusters of all users that are UP or INIT,
 including the clusters that the jobs and serve controllers launch (managed job
@@ -90,6 +112,10 @@ ADMISSION_LOCK_TIMEOUT_SECONDS = 30
 
 UNIT_CHIPS = 'chips'
 UNIT_SLICES = 'slices'
+SPOT_SUFFIX = '-spot'
+DEFAULT_ZONE_KEY = 'default'
+# The label that ties a queued resource's node to its cluster on the cloud.
+_CLUSTER_NAME_LABEL = 'ray-cluster-name'
 
 _GATED_REQUESTS = (
     request_names.AdminPolicyRequestName.CLUSTER_LAUNCH,
@@ -127,6 +153,8 @@ _WAITING_MARKER_RE = re.compile(r'\[tpu-quota (\S+) (under|over)-share\]')
 _ADMITTED_MARKER = '[tpu-quota admitted]'
 
 Usage = Dict[str, int]
+# The candidate zones of a launch and the queued-resource requests it makes.
+QueuedDemand = Tuple[List[str], int]
 
 
 @dataclasses.dataclass
@@ -135,6 +163,7 @@ class Quota:
     unit: str
     pool: Dict[str, int]
     per_user: Dict[str, Dict[str, int]]
+    queued_resources: Dict[str, int] = dataclasses.field(default_factory=dict)
 
     @classmethod
     def from_dict(cls, config: Dict[str, Any]) -> 'Quota':
@@ -147,14 +176,51 @@ class Quota:
             str(user): {str(k): int(v) for k, v in (limits or {}).items()}
             for user, limits in (config.get('per_user') or {}).items()
         }
-        return cls(unit=unit, pool=pool, per_user=per_user)
+        queued = {
+            str(k): int(v)
+            for k, v in (config.get('queued_resources') or {}).items()
+        }
+        return cls(unit=unit,
+                   pool=pool,
+                   per_user=per_user,
+                   queued_resources=queued)
 
-    def user_limit(self, user: str, family: str) -> int:
-        """The user's share of a family, falling back to default and pool."""
+    def user_limit(self, user: str, key: str) -> int:
+        """The user's share of a quota key, falling back to default and pool."""
         for limits in (self.per_user.get(user), self.per_user.get('default')):
-            if limits is not None and family in limits:
-                return limits[family]
-        return self.pool[family]
+            if limits is not None and key in limits:
+                return limits[key]
+        return self.pool[key]
+
+    def governing_key(self, key: str) -> Optional[str]:
+        """The pool key that a usage key counts against, or None.
+
+        ``key`` is a family for on-demand usage and ``<family>-spot`` for spot
+        usage. Spot usage falls back to the family when the pool has no
+        ``-spot`` key for it.
+        """
+        if key in self.pool:
+            return key
+        if key.endswith(SPOT_SUFFIX):
+            family = key[:-len(SPOT_SUFFIX)]
+            if family in self.pool:
+                return family
+        return None
+
+    def fold(self, usage: Usage) -> Usage:
+        """Usage per pool key, dropping the keys that are not governed."""
+        folded: Usage = {}
+        for key, amount in usage.items():
+            governing = self.governing_key(key)
+            if governing is not None:
+                folded[governing] = folded.get(governing, 0) + amount
+        return folded
+
+    def queued_limit(self, zone: str) -> Optional[int]:
+        """The zone's cap on queued-resource requests, or None if ungoverned."""
+        if zone in self.queued_resources:
+            return self.queued_resources[zone]
+        return self.queued_resources.get(DEFAULT_ZONE_KEY)
 
 
 def quota_file_path() -> str:
@@ -202,18 +268,27 @@ def tpu_amount(acc_name: str, unit: str) -> int:
     return size
 
 
-def _add_accelerators(usage: Usage, accelerators: Dict[str, Any],
-                      num_nodes: int, unit: str) -> None:
+def usage_key(family: str, use_spot: bool) -> str:
+    """'v4', True -> 'v4-spot'; on-demand usage is keyed by the family."""
+    return f'{family}{SPOT_SUFFIX}' if use_spot else family
+
+
+def _add_accelerators(usage: Usage,
+                      accelerators: Dict[str, Any],
+                      num_nodes: int,
+                      unit: str,
+                      use_spot: bool = False) -> None:
     for acc_name, count in accelerators.items():
         family = tpu_family(str(acc_name))
         if family is None:
             continue
         amount = tpu_amount(str(acc_name), unit) * int(count) * num_nodes
-        usage[family] = usage.get(family, 0) + amount
+        key = usage_key(family, use_spot)
+        usage[key] = usage.get(key, 0) + amount
 
 
 def task_demand(task: Any, unit: str) -> Usage:
-    """The TPU demand of a task, per family.
+    """The TPU demand of a task, per usage key (see ``usage_key``).
 
     With several candidate resources (``any_of`` or ``ordered``) the policy
     runs before the optimizer picks one, so the largest candidate counts.
@@ -223,10 +298,49 @@ def task_demand(task: Any, unit: str) -> Usage:
         candidate: Usage = {}
         if resources.accelerators:
             _add_accelerators(candidate, resources.accelerators, task.num_nodes,
-                              unit)
-        for family, amount in candidate.items():
-            demand[family] = max(demand.get(family, 0), amount)
+                              unit, resources.use_spot is True)
+        for key, amount in candidate.items():
+            demand[key] = max(demand.get(key, 0), amount)
     return demand
+
+
+def _resource_zones(resources: Any) -> List[str]:
+    """The zones a TPU launch of these resources can land in.
+
+    The named zone, or the zones of the named region that offer the
+    accelerator according to the catalog. Empty when neither is named.
+    """
+    if resources.zone is not None:
+        return [resources.zone]
+    if resources.region is None or not resources.accelerators:
+        return []
+    acc_name, acc_count = next(iter(resources.accelerators.items()))
+    # pylint: disable=import-outside-toplevel
+    from sky import catalog
+    regions = catalog.get_region_zones_for_accelerators(
+        str(acc_name), int(acc_count), resources.use_spot is True, clouds='gcp')
+    return sorted({
+        zone.name for region in regions if region.name == resources.region
+        for zone in (region.zones or [])
+    })
+
+
+def task_queued_demand(task: Any) -> Optional[QueuedDemand]:
+    """The candidate zones and the queued-resource requests of a task.
+
+    None unless the task has exactly one candidate resources that requests
+    a queued resource and names a zone or a region with TPU zones.
+    """
+    if len(task.resources) != 1:
+        return None
+    resources = next(iter(task.resources))
+    args = resources.accelerator_args or {}
+    if not args.get('gcp_queued_resource'):
+        return None
+    zones = _resource_zones(resources)
+    if not zones:
+        return None
+    return zones, task.num_nodes
 
 
 def paused_error(message: str) -> exceptions.ExecutionPausedError:
@@ -282,6 +396,14 @@ def _job_records() -> List[Dict[str, Any]]:
                            f'{common_utils.format_exception(e)}') from e
 
 
+def _cluster_use_spot(record: Dict[str, Any]) -> bool:
+    handle = record.get('handle')
+    launched = getattr(handle, 'launched_resources', None)
+    if launched is not None:
+        return getattr(launched, 'use_spot', False) is True
+    return '[Spot]' in str(record.get('resources_str') or '')
+
+
 def _cluster_accelerators(record: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     handle = record.get('handle')
     launched = getattr(handle, 'launched_resources', None)
@@ -297,7 +419,7 @@ def _cluster_accelerators(record: Dict[str, Any]) -> Optional[Dict[str, Any]]:
 
 
 def current_usage(unit: str) -> Tuple[Dict[str, Usage], Usage]:
-    """TPU usage per user and in total.
+    """TPU usage per user and in total, per usage key (see ``usage_key``).
 
     Counts the clusters of all users, the managed jobs of all users that have
     no cluster yet, and the reservations of admitted launch requests whose
@@ -309,10 +431,10 @@ def current_usage(unit: str) -> Tuple[Dict[str, Usage], Usage]:
     visible_jobs: Set[str] = set()
 
     def _account(user: Optional[str], accelerators: Dict[str, Any],
-                 num_nodes: int) -> None:
+                 num_nodes: int, use_spot: bool) -> None:
         user_usage = by_user.setdefault(user or '', {})
-        _add_accelerators(user_usage, accelerators, num_nodes, unit)
-        _add_accelerators(total, accelerators, num_nodes, unit)
+        _add_accelerators(user_usage, accelerators, num_nodes, unit, use_spot)
+        _add_accelerators(total, accelerators, num_nodes, unit, use_spot)
 
     for record in _cluster_records():
         status = record.get('status')
@@ -324,7 +446,7 @@ def current_usage(unit: str) -> Tuple[Dict[str, Usage], Usage]:
         if not accelerators:
             continue
         _account(record.get('user_name'), accelerators,
-                 int(record.get('num_nodes') or 1))
+                 int(record.get('num_nodes') or 1), _cluster_use_spot(record))
 
     for record in _job_records():
         status = record.get('status')
@@ -352,7 +474,8 @@ def current_usage(unit: str) -> Tuple[Dict[str, Usage], Usage]:
             }
         if not accelerators:
             continue
-        _account(record.get('user_name'), accelerators, num_nodes)
+        use_spot = '[Spot]' in str(record.get('resources') or '')
+        _account(record.get('user_name'), accelerators, num_nodes, use_spot)
 
     for reservation in pending_reservations(visible_clusters, visible_jobs):
         if reservation.get('unit') != unit:
@@ -382,25 +505,32 @@ def _running_requests() -> List[api_requests.Request]:
     return _gated_requests_with_status(api_requests.RequestStatus.RUNNING)
 
 
-def _record_admission(user: str, unit: str, demand: Usage,
+def _record_admission(user: str,
+                      unit: str,
+                      demand: Usage,
                       cluster_name: Optional[str],
-                      job_name: Optional[str]) -> None:
+                      job_name: Optional[str],
+                      queued: Optional[Dict[str, Any]] = None) -> None:
     """Stores the admitted demand on the current request.
 
-    The reservation is counted by ``current_usage`` until the launched
-    cluster (or managed job, matched by name) is visible, or until the
-    request leaves the RUNNING status. Outside of a request context (unit
-    tests, in-process launches) there is no request row to write to.
+    The reservation's ``demand`` is counted by ``current_usage`` until the
+    launched cluster (or managed job, matched by name) is visible, and its
+    ``queued`` requests by ``queued_usage`` until the cluster's queued
+    resources are listed in their zone; both stop counting when the request
+    leaves the RUNNING status. Outside of a request context (unit tests,
+    in-process launches) there is no request row to write to.
     """
     if not common_utils.is_in_request_context():
         return
-    reservation = {
+    reservation: Dict[str, Any] = {
         'user': user,
         'unit': unit,
         'demand': demand,
         'cluster': cluster_name,
         'job': job_name,
     }
+    if queued is not None:
+        reservation['queued'] = queued
     with api_requests.update_request(
             common_utils.get_current_request_id()) as request:
         if request is None:
@@ -408,13 +538,8 @@ def _record_admission(user: str, unit: str, demand: Usage,
         request.status_msg = f'{_ADMITTED_MARKER} {json.dumps(reservation)}'
 
 
-def pending_reservations(visible_clusters: Set[str],
-                         visible_jobs: Set[str]) -> List[Dict[str, Any]]:
-    """Reservations of admitted requests that are not yet visible as usage.
-
-    A reservation whose cluster or job name is visible is dropped: the
-    cluster or job records already count it.
-    """
+def admitted_reservations() -> List[Dict[str, Any]]:
+    """Reservations of the other admitted requests that are still RUNNING."""
     current_id = common_utils.get_current_request_id()
     reservations = []
     for request in _running_requests():
@@ -429,12 +554,83 @@ def pending_reservations(visible_clusters: Set[str],
             logger.warning(f'Request {request.request_id} carries a '
                            f'malformed TPU reservation: {status_msg!r}')
             continue
-        if reservation.get('cluster') in visible_clusters:
-            continue
-        if reservation.get('job') in visible_jobs:
-            continue
         reservations.append(reservation)
     return reservations
+
+
+def pending_reservations(visible_clusters: Set[str],
+                         visible_jobs: Set[str]) -> List[Dict[str, Any]]:
+    """Reservations of admitted requests that are not yet visible as usage.
+
+    A reservation whose cluster or job name is visible is dropped: the
+    cluster or job records already count it.
+    """
+    return [
+        reservation for reservation in admitted_reservations()
+        if reservation.get('cluster') not in visible_clusters and
+        reservation.get('job') not in visible_jobs
+    ]
+
+
+def _zone_queued_resources(zone: str) -> Tuple[int, Set[str]]:
+    """The zone's queued-resource requests, and the clusters that own them.
+
+    Lists every request in the zone, whatever its state and owner, since GCP
+    counts all of them against the zone's limit. A request's owner is the
+    cluster-name label of its nodes.
+    """
+    # pylint: disable=import-outside-toplevel
+    from sky.clouds import gcp as gcp_cloud
+    from sky.provision.gcp import instance_utils
+    project_id = gcp_cloud.GCP.get_project_id()
+    resources = instance_utils.GCPTPUVMInstance.load_resource().projects(
+    ).locations().queuedResources()
+    request = resources.list(parent=f'projects/{project_id}/locations/{zone}')
+    count = 0
+    owners: Set[str] = set()
+    while request is not None:
+        response = request.execute(num_retries=2)
+        if response.get('unreachable'):
+            raise RuntimeError('Queued resources are unreachable: '
+                               f'{response["unreachable"]}')
+        for resource in response.get('queuedResources', []):
+            count += 1
+            for spec in resource.get('tpu', {}).get('nodeSpec', []):
+                owner = spec.get('node', {}).get('labels',
+                                                 {}).get(_CLUSTER_NAME_LABEL)
+                if owner:
+                    owners.add(owner)
+        request = resources.list_next(request, response)
+    return count, owners
+
+
+def queued_usage(zone: str) -> int:
+    """The queued-resource requests in a zone, counting admitted launches.
+
+    GCP's list of the zone's requests, plus the requests of admitted launches
+    whose cluster has none listed yet. A failure to list parks the request,
+    since admitting it blind could exceed the zone's limit.
+    """
+    try:
+        count, owners = _zone_queued_resources(zone)
+    except Exception as e:  # pylint: disable=broad-except
+        raise paused_error(f'Failed to list the queued resources in {zone} '
+                           'for the TPU quota: '
+                           f'{common_utils.format_exception(e)}') from e
+    names_on_cloud = {
+        str(record.get('name')): getattr(record.get('handle'),
+                                         'cluster_name_on_cloud', None)
+        for record in _cluster_records()
+    }
+    for reservation in admitted_reservations():
+        queued = reservation.get('queued')
+        if not queued or queued.get('zone') != zone:
+            continue
+        name_on_cloud = names_on_cloud.get(str(reservation.get('cluster')))
+        if isinstance(name_on_cloud, str) and name_on_cloud in owners:
+            continue
+        count += int(queued.get('count', 0))
+    return count
 
 
 def _admission_lock() -> locks.DistributedLock:
@@ -485,11 +681,16 @@ class TPUQuotaPolicy(admin_policy.AdminPolicy):
         quota = load_quota()
         if quota is None:
             return passthrough
-        demand = {
-            family: amount for family, amount in task_demand(
-                user_request.task, quota.unit).items() if family in quota.pool
-        }
-        if not demand:
+        demand = quota.fold(task_demand(user_request.task, quota.unit))
+        queued = None
+        if gated and quota.queued_resources:
+            try:
+                queued = task_queued_demand(user_request.task)
+            except Exception as e:  # pylint: disable=broad-except
+                logger.warning('Failed to resolve the zones of a queued '
+                               'resource for the TPU quota; not gating it: '
+                               f'{common_utils.format_exception(e)}')
+        if not demand and queued is None:
             return passthrough
         for family, amount in demand.items():
             pool = quota.pool[family]
@@ -507,14 +708,17 @@ class TPUQuotaPolicy(admin_policy.AdminPolicy):
             'Failed to get the user initiating the request.')
         try:
             with _admission_lock():
-                cls._admit(user_request, quota, demand)
+                cls._admit(user_request, quota, demand, queued)
         except locks.LockTimeout:
             cls.park('Waiting for the TPU quota admission lock.')
         return passthrough
 
     @classmethod
-    def _admit(cls, user_request: admin_policy.UserRequest, quota: Quota,
-               demand: Usage) -> None:
+    def _admit(cls,
+               user_request: admin_policy.UserRequest,
+               quota: Quota,
+               demand: Usage,
+               queued: Optional[QueuedDemand] = None) -> None:
         """Parks the request unless it fits; records the admission otherwise.
 
         Runs under the admission lock, so the usage read here cannot change
@@ -523,6 +727,8 @@ class TPUQuotaPolicy(admin_policy.AdminPolicy):
         assert user_request.user is not None
         user = user_request.user.name or ''
         by_user, total = current_usage(quota.unit)
+        by_user = {name: quota.fold(usage) for name, usage in by_user.items()}
+        total = quota.fold(total)
         for family, amount in demand.items():
             limit = quota.user_limit(user, family)
             pool = quota.pool[family]
@@ -544,11 +750,46 @@ class TPUQuotaPolicy(admin_policy.AdminPolicy):
                 logger.info(f'User {user} borrows {amount} {family} '
                             f'{quota.unit}: {mine} + {amount} > share {limit}, '
                             f'pool {used} + {amount} <= {pool}.')
+        queued_reservation = cls._admit_queued(user, quota, queued)
         cluster_name = None
         if user_request.request_options is not None:
             cluster_name = user_request.request_options.cluster_name
-        _record_admission(user, quota.unit, demand, cluster_name,
-                          user_request.task.name)
+        if queued_reservation is None:
+            _record_admission(user, quota.unit, demand, cluster_name,
+                              user_request.task.name)
+        else:
+            _record_admission(user, quota.unit, demand, cluster_name,
+                              user_request.task.name, queued_reservation)
+
+    @classmethod
+    def _admit_queued(
+            cls, user: str, quota: Quota,
+            queued: Optional[QueuedDemand]) -> Optional[Dict[str, Any]]:
+        """Parks the request unless a candidate zone has room for its queued
+        resources. Returns the reservation to record, which names the zone
+        only when there is a single candidate.
+        """
+        if queued is None:
+            return None
+        zones, count = queued
+        if any(quota.queued_limit(zone) is None for zone in zones):
+            # The launch can land in a zone that is not governed.
+            return None
+        full = []
+        for zone in zones:
+            limit = quota.queued_limit(zone)
+            assert limit is not None
+            used = queued_usage(zone)
+            if used + count <= limit:
+                break
+            full.append(f'{zone} {used}/{limit}')
+        else:
+            cls.park(f'[tpu-quota queued-resources] {user} waits for {count} '
+                     'queued-resource request(s): every candidate zone is '
+                     f'full ({", ".join(full)}).')
+        if len(zones) != 1:
+            return None
+        return {'zone': zones[0], 'count': count}
 
     @staticmethod
     def park(message: str) -> NoReturn:
