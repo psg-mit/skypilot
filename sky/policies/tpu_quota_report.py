@@ -289,6 +289,24 @@ def _gcp_queued_zones(rows: List[Dict[str, Any]]) -> Set[str]:
     }
 
 
+def _gcp_error(error: Exception) -> str:
+    """An API error as its HTTP status and message, without the details.
+
+    The Service Usage API's 403 carries the help token, the violations and a
+    troubleshooter URL, well over a thousand characters, while its message
+    ("Permission denied to get quota on service [...]") is what to act on:
+    the server's identity needs ``serviceusage.quotas.get``.
+    """
+    status = getattr(getattr(error, 'resp', None), 'status', None)
+    reason = getattr(error, 'reason', None)
+    if status is None or not reason:
+        return common_utils.format_exception(error)
+    message = str(reason).split('\n', 1)[0]
+    if int(status) == 403:
+        message += ' (the API server\'s identity needs serviceusage.quotas.get)'
+    return f'HTTP {status}: {message}'
+
+
 def gcp_tpu_quotas() -> Dict[str, Any]:
     """``read_gcp_tpu_quotas``, reused for ``GCP_CACHE_SECONDS``.
 
@@ -321,7 +339,7 @@ def read_gcp_tpu_quotas() -> Dict[str, Any]:
         try:
             metrics = _gcp_metrics(service)
         except Exception as e:  # pylint: disable=broad-except
-            errors.append(f'{service}: {common_utils.format_exception(e)}')
+            errors.append(f'{service}: {_gcp_error(e)}')
             continue
         for metric in metrics:
             if not _is_tpu_metric(service, metric):
