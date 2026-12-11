@@ -104,8 +104,10 @@ def test_gcp_limit_takes_tightest_bucket():
     assert {r['scope'] for r in used} == {'us-central2-b', 'us-central2'}
     # A zone without a bucket of its own falls back to the per-zone default.
     assert check_lib.gcp_limit(ROWS, TPU, 'tpu-v6e', 'europe-west4-a')[0] == 512
-    # A zero bucket forbids the resource where it applies.
-    assert check_lib.gcp_limit(ROWS, TPU, 'tpu-v5p', 'us-east5-b')[0] == 0
+    # A zero bucket forbids the resource where it applies, and comes first.
+    limit, used = check_lib.gcp_limit(ROWS, TPU, 'tpu-v5p', 'us-east5-b')
+    assert limit == 0
+    assert used[0]['scope'] == 'us-east5-b'
     # A region is bounded by its own bucket, or the per-region default.
     assert check_lib.gcp_limit(ROWS, COMPUTE, 'preemptible_tpu_v5p',
                                'us-east5')[0] == 1536
@@ -141,6 +143,13 @@ def test_pool_checks_by_api_and_tier():
     assert pool['v4']['status'] == 'ok'
     assert pool['v4']['gcp_limit'] == 128
     assert pool['v4']['metrics'] == ['tpu-v4s-pod']
+    # Of the equal zone and region limits, the zone's decides.
+    assert pool['v4']['bounds'] == [{
+        'metric': 'tpu-v4s-pod',
+        'scope': 'us-central2-b',
+        'limit': 256,
+        'unit': 'TensorCores',
+    }]
     # A -spot key with no entry of its own uses its family's, against the
     # preemptible metric.
     assert pool['v4-spot']['status'] == 'over'
@@ -151,9 +160,18 @@ def test_pool_checks_by_api_and_tier():
     assert pool['v5p-spot']['status'] == 'ok'
     assert pool['v5p-spot']['gcp_limit'] == 1536
     assert pool['v5p-spot']['service'] == COMPUTE
+    assert pool['v5p-spot']['bounds'] == [{
+        'metric': 'preemptible_tpu_v5p',
+        'scope': 'us-east5',
+        'limit': 1536,
+        'unit': 'chips',
+    }]
     # A key with no -spot counterpart covers both tiers, so both quotas count.
     assert pool['v6e']['metrics'] == ['tpu-v6e', 'tpu-v6e-preemptible']
     assert pool['v6e']['gcp_limit'] == 2048
+    bounds = [(b['metric'], b['scope']) for b in pool['v6e']['bounds']]
+    assert bounds == [('tpu-v6e', 'each zone'),
+                      ('tpu-v6e-preemptible', 'each zone')]
     assert pool['v6e']['status'] == 'ok'
     assert len(result['alerts']) == 1
     assert result['alerts'][0].startswith(
@@ -222,6 +240,12 @@ def test_queued_checks_and_share_alerts():
     assert queued['europe-west4-a']['gcp_limit'] == 200
     assert queued['us-central2-b']['status'] == 'over'
     assert queued['us-central2-b']['gcp_limit'] == 50
+    assert queued['us-central2-b']['bounds'] == [{
+        'metric': 'queuedResources',
+        'scope': 'each zone',
+        'limit': 50,
+        'unit': 'requests',
+    }]
     alerts = result['alerts']
     assert any('cap for us-central2-b is 60' in a for a in alerts)
     assert any('`per_user.default.v4` is 200' in a for a in alerts)

@@ -100,14 +100,26 @@ def _is_zone(location: str) -> bool:
     return _ZONE_RE.match(location) is not None
 
 
+def _counts_cores(api: str, family: str) -> bool:
+    return api == API_TPU and family in tpu_quota._CORE_COUNTED_FAMILIES  # pylint: disable=protected-access
+
+
 def _to_chips(api: str, family: str, limit: int) -> int:
-    if api == API_TPU and family in tpu_quota._CORE_COUNTED_FAMILIES:  # pylint: disable=protected-access
-        return limit // 2
-    return limit
+    return limit // 2 if _counts_cores(api, family) else limit
 
 
 def _row_id(row: Dict[str, Any]) -> Tuple[str, str, str]:
     return row['service'], row['metric'], row['scope']
+
+
+def _bound(row: Dict[str, Any], unit: str) -> Dict[str, Any]:
+    """The GCP row that decides a check, as the page shows it."""
+    return {
+        'metric': row['metric'],
+        'scope': row['scope'],
+        'limit': row['limit'],
+        'unit': unit,
+    }
 
 
 def gcp_limit(rows: Iterable[Dict[str, Any]], service: str, metric: str,
@@ -117,8 +129,9 @@ def gcp_limit(rows: Iterable[Dict[str, Any]], service: str, metric: str,
     For a zone, its zone bucket (or the per-zone default), its region's
     bucket (or the per-region default) and any project-wide bucket all
     apply; for a region, its region's and the project-wide buckets. Returns
-    the smallest limit and the rows it was read from, or None when GCP
-    reports no limit for the metric there.
+    the smallest limit and the rows it was read from, the smallest first
+    (the most specific of equal ones), or None when GCP reports no limit for
+    the metric there.
     """
     of_metric = [
         r for r in rows if r['service'] == service and r['metric'] == metric
@@ -136,7 +149,8 @@ def gcp_limit(rows: Iterable[Dict[str, Any]], service: str, metric: str,
     used.extend(r for r in of_metric if r.get('per') == 'project')
     if not used:
         return None
-    return min(r['limit'] for r in used), used
+    used.sort(key=lambda r: r['limit'])
+    return used[0]['limit'], used
 
 
 def _split(key: str) -> Tuple[str, bool]:
@@ -158,6 +172,7 @@ def _pool_check(quota: tpu_quota.Quota, gcp_map: GcpMap, key: str,
         'service': None,
         'location': None,
         'metrics': [],
+        'bounds': [],
         'gcp_limit': None,
         'status': STATUS_UNMAPPED,
         'message': f'`gcp` names no API and location for `{key}`.',
@@ -194,7 +209,11 @@ def _pool_check(quota: tpu_quota.Quota, gcp_map: GcpMap, key: str,
         limit, used = found
         for row in used:
             checked.setdefault(_row_id(row), set()).add(key)
-        total += _to_chips(api, family, limit)
+        chips = _to_chips(api, family, limit)
+        check['bounds'].append(
+            _bound(used[0],
+                   'TensorCores' if _counts_cores(api, family) else 'chips'))
+        total += chips
     check['gcp_limit'] = total
     if quota.pool[key] > total:
         check.update(status=STATUS_OVER,
@@ -220,6 +239,7 @@ def _queued_check(quota: tpu_quota.Quota, zone: str, rows: List[Dict[str, Any]],
         'zone': zone,
         'skypilot_limit': limit,
         'gcp_limit': None,
+        'bounds': [],
         'status': STATUS_UNKNOWN,
         'message': '',
     }
@@ -233,6 +253,7 @@ def _queued_check(quota: tpu_quota.Quota, zone: str, rows: List[Dict[str, Any]],
     for row in used:
         checked.setdefault(_row_id(row), set()).add(f'queued {zone}')
     check['gcp_limit'] = gcp
+    check['bounds'] = [_bound(used[0], 'requests')]
     if limit is None:
         check['status'] = STATUS_UNMAPPED
         check['message'] = (f'No queued-resource cap covers {zone}; GCP '

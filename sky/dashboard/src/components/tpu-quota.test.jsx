@@ -101,6 +101,14 @@ const report = (overrides = {}) => ({
         api: 'tpu',
         location: 'us-central2-b',
         metrics: ['tpu-v4s-pod-preemptible'],
+        bounds: [
+          {
+            metric: 'tpu-v4s-pod-preemptible',
+            scope: 'us-central2-b',
+            limit: 256,
+            unit: 'TensorCores',
+          },
+        ],
         gcp_limit: 128,
         status: 'ok',
         message: '',
@@ -226,6 +234,16 @@ test('shows the quota, zones and GCP limits read-only for a non-admin', async ()
   expect(screen.getByText('alice: 2/25, no live cluster: 48')).toBeTruthy();
   expect(screen.getByText('queued requests, us-central2-b')).toBeTruthy();
   expect(screen.getByText('Preemptible TPU-V4 pod cores')).toBeTruthy();
+  // The SkyPilot quota names the GCP limit that decides its check.
+  expect(
+    screen.getByText(
+      (_, el) =>
+        el.tagName === 'DIV' &&
+        el.textContent ===
+          'tpu-v4s-pod-preemptible in us-central2-b: 256 TensorCores'
+    )
+  ).toBeTruthy();
+  expect(screen.queryByText('Checked for')).toBeNull();
   expect(
     screen.getByText('compute.googleapis.com: permission denied')
   ).toBeTruthy();

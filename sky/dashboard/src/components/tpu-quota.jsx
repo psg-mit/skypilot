@@ -127,14 +127,34 @@ function GcpLimitCell({ check, unit }) {
         {over ? 'exceeded' : 'fits'}
       </span>
       {where && <div className="text-xs text-gray-500">{where}</div>}
-      {check.metrics && check.metrics.length > 0 && (
-        <div className="text-xs text-gray-400 font-mono">
-          {check.metrics.join(' + ')}
-        </div>
-      )}
+      <GcpBounds check={check} />
     </div>
   );
 }
+
+// The GCP limit that decides a check: of the zone, region and project limits
+// that bound a location, the smallest, in GCP's own unit.
+function GcpBounds({ check }) {
+  const bounds = check.bounds || [];
+  if (bounds.length === 0) {
+    return check.metrics && check.metrics.length > 0 ? (
+      <div className="text-xs text-gray-400 font-mono">
+        {check.metrics.join(' + ')}
+      </div>
+    ) : null;
+  }
+  return bounds.map((bound) => (
+    <div
+      key={`${bound.metric}/${bound.scope}`}
+      className="text-xs text-gray-400"
+    >
+      <span className="font-mono">{bound.metric}</span> in {bound.scope}:{' '}
+      {bound.limit} {bound.unit}
+    </div>
+  ));
+}
+
+GcpBounds.propTypes = { check: PropTypes.object };
 
 GcpLimitCell.propTypes = { check: PropTypes.object, unit: PropTypes.string };
 
@@ -370,7 +390,6 @@ function GcpTable({ gcp }) {
               <TableHead>Applies to</TableHead>
               <TableHead>Limit</TableHead>
               <TableHead>Default</TableHead>
-              <TableHead>Checked for</TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
@@ -389,9 +408,6 @@ function GcpTable({ gcp }) {
                   {row.default_limit === null || row.default_limit === undefined
                     ? '-'
                     : row.default_limit}
-                </TableCell>
-                <TableCell className="text-sm font-mono">
-                  {(row.checked_for || []).join(', ') || '-'}
                 </TableCell>
               </TableRow>
             ))}
