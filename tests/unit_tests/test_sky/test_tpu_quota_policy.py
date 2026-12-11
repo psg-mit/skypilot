@@ -150,7 +150,8 @@ def usage(monkeypatch):
         'parked': [],
         'running': [],
         'admitted': [],
-        # zone -> (queued resources listed by GCP, owning clusters on cloud)
+        # zone -> (queued resources listed by GCP,
+        #          {owning cluster on cloud: its listed requests})
         'queued': {},
         'lock': _FakeLock(),
     }
@@ -163,7 +164,7 @@ def usage(monkeypatch):
     monkeypatch.setattr(tpu_quota, '_admission_lock', lambda: state['lock'])
 
     def zone_queued_resources(zone):
-        value = state['queued'].get(zone, (0, set()))
+        value = state['queued'].get(zone, (0, {}))
         if isinstance(value, Exception):
             raise value
         return value
@@ -1029,12 +1030,12 @@ def test_task_queued_demand(monkeypatch):
 
 def test_parks_when_zone_queue_is_full(quota_file, usage):
     quota_file(_QUEUED_LIMITS)
-    usage['queued']['us-central2-b'] = (3, set())
+    usage['queued']['us-central2-b'] = (3, {})
     with pytest.raises(exceptions.ExecutionPausedError) as exc_info:
         _apply(_queued_request('bob', _queued_task(zone='us-central2-b')))
     message = str(exc_info.value)
     assert message.startswith('[tpu-quota queued-resources]')
-    assert 'us-central2-b 3/3' in message
+    assert 'us-central2-b: bob at 0/-, zone at 3/3' in message
     assert not usage['admitted']
     # A parked queued-resource request does not make borrowers yield.
     assert not tpu_quota.under_share_waiters('v4-spot', 'other')
@@ -1042,7 +1043,7 @@ def test_parks_when_zone_queue_is_full(quota_file, usage):
 
 def test_admits_and_reserves_when_zone_has_room(quota_file, usage):
     quota_file(_QUEUED_LIMITS)
-    usage['queued']['us-central2-b'] = (2, set())
+    usage['queued']['us-central2-b'] = (2, {})
     _apply(
         _queued_request('bob',
                         _queued_task(zone='us-central2-b'),
@@ -1061,15 +1062,15 @@ def test_admits_and_reserves_when_zone_has_room(quota_file, usage):
 
 def test_queue_cap_applies_to_ungoverned_families(quota_file, usage):
     quota_file({'unit': 'chips', 'queued_resources': {'default': 1}})
-    usage['queued']['us-central2-b'] = (1, set())
+    usage['queued']['us-central2-b'] = (1, {})
     with pytest.raises(exceptions.ExecutionPausedError):
         _apply(_queued_request('bob', _queued_task(zone='us-central2-b')))
 
 
 def test_admits_when_any_candidate_zone_has_room(quota_file, usage):
     quota_file(_QUEUED_LIMITS)
-    usage['queued']['us-central2-a'] = (3, set())
-    usage['queued']['us-central2-b'] = (0, set())
+    usage['queued']['us-central2-a'] = (3, {})
+    usage['queued']['us-central2-b'] = (0, {})
     task = _queued_task(zone='us-central2-a')
     task.resources[0].zone = None
     with mock.patch.object(tpu_quota,
@@ -1091,7 +1092,7 @@ def test_ungoverned_zone_is_not_gated(quota_file, usage):
             'europe-west4-a': 1
         },
     })
-    usage['queued']['us-central2-b'] = (500, set())
+    usage['queued']['us-central2-b'] = (500, {})
     _apply(_queued_request('bob', _queued_task(zone='us-central2-b')))
     assert 'queued' not in usage['admitted'][-1]
 
@@ -1112,7 +1113,7 @@ def test_queued_usage_counts_unlisted_reservations(usage):
                         status=status_lib.ClusterStatus.INIT)
     unlisted['handle'].cluster_name_on_cloud = 'unlisted-abcd'
     usage['clusters'] = [listed, unlisted]
-    usage['queued']['us-central2-b'] = (4, {'listed-abcd', 'orphan-1234'})
+    usage['queued']['us-central2-b'] = (4, {'listed-abcd': 1, 'orphan-1234': 3})
 
     def running(request_id, cluster, zone='us-central2-b'):
         request = _running(request_id,
@@ -1135,7 +1136,8 @@ def test_queued_usage_counts_unlisted_reservations(usage):
         # Another zone.
         running('r4', 'elsewhere', zone='europe-west4-a'),
     ]
-    assert tpu_quota.queued_usage('us-central2-b') == 6
+    # 4 listed (1 of bob's, 3 orphaned) + bob's 2 unlisted reservations.
+    assert tpu_quota.queued_usage('us-central2-b') == (6, {'bob': 3})
 
 
 def test_zone_queued_resources_counts_every_request(monkeypatch):
@@ -1188,6 +1190,111 @@ def test_zone_queued_resources_counts_every_request(monkeypatch):
                         lambda: resource)
     monkeypatch.setattr(GCP, 'get_project_id', lambda *a, **k: 'proj')
     assert tpu_quota._zone_queued_resources(  # pylint: disable=protected-access
-        'us-central2-b') == (3, {'a-1', 'b-2'})
+        'us-central2-b') == (3, {
+            'a-1': 1,
+            'b-2': 1
+        })
     queued_resources.list.assert_called_once_with(
         parent='projects/proj/locations/us-central2-b')
+
+
+_PER_USER_QUEUED_LIMITS = {
+    'unit': 'chips',
+    'queued_resources': {
+        'default': 10,
+    },
+    'per_user_queued_resources': {
+        'default': {
+            'default': 2,
+            'europe-west4-a': 5,
+        },
+        'alice': {
+            'default': 4,
+        },
+    },
+}
+
+
+def test_queued_user_limit_fallbacks():
+    quota = tpu_quota.Quota.from_dict(_PER_USER_QUEUED_LIMITS)
+    assert quota.queued_user_limit('bob', 'us-central2-b') == 2
+    assert quota.queued_user_limit('bob', 'europe-west4-a') == 5
+    # alice's own default wins over the default entry's zone key.
+    assert quota.queued_user_limit('alice', 'europe-west4-a') == 4
+    assert tpu_quota.Quota.from_dict(_QUEUED_LIMITS).queued_user_limit(
+        'bob', 'us-central2-b') is None
+    assert tpu_quota.Quota.from_dict({
+        'per_user_queued_resources': {
+            'default': {
+                'default': 1
+            }
+        }
+    }).governs_queued_resources
+
+
+def _owned(name, user, name_on_cloud):
+    record = _cluster(user, {'tpu-v4-8': 1}, name=name)
+    record['handle'].cluster_name_on_cloud = name_on_cloud
+    return record
+
+
+def test_user_at_queued_cap_parks_while_zone_has_room(quota_file, usage):
+    quota_file(_PER_USER_QUEUED_LIMITS)
+    usage['clusters'] = [
+        _owned('w1', 'bob', 'w1-abcd'),
+        _owned('w2', 'bob', 'w2-abcd'),
+    ]
+    usage['queued']['us-central2-b'] = (3, {
+        'w1-abcd': 1,
+        'w2-abcd': 1,
+        'orphan': 1
+    })
+    with pytest.raises(exceptions.ExecutionPausedError) as exc_info:
+        _apply(_queued_request('bob', _queued_task(zone='us-central2-b')))
+    assert 'us-central2-b: bob at 2/2, zone at 3/10' in str(exc_info.value)
+    # carol holds none and is admitted into the same zone.
+    _apply(
+        _queued_request('carol',
+                        _queued_task(zone='us-central2-b'),
+                        cluster_name='c1'))
+    assert usage['admitted'][-1]['queued'] == {
+        'zone': 'us-central2-b',
+        'count': 1
+    }
+
+
+def test_queued_cap_does_not_borrow(quota_file, usage):
+    quota_file(_PER_USER_QUEUED_LIMITS)
+    # bob holds his 2 in an otherwise empty zone; the cap still holds.
+    usage['clusters'] = [_owned('w1', 'bob', 'w1-abcd')]
+    usage['queued']['us-central2-b'] = (2, {'w1-abcd': 2})
+    with pytest.raises(exceptions.ExecutionPausedError):
+        _apply(_queued_request('bob', _queued_task(zone='us-central2-b')))
+
+
+def test_user_reservations_count_against_user_cap(quota_file, usage):
+    quota_file(_PER_USER_QUEUED_LIMITS)
+    request = _running('r1', user='bob', demand={}, cluster='w9')
+    reservation = json.loads(request.status_msg[len('[tpu-quota admitted] '):])
+    reservation['queued'] = {'zone': 'us-central2-b', 'count': 2}
+    request.status_msg = f'[tpu-quota admitted] {json.dumps(reservation)}'
+    usage['running'] = [request]
+    with pytest.raises(exceptions.ExecutionPausedError, match='bob at 2/2'):
+        _apply(_queued_request('bob', _queued_task(zone='us-central2-b')))
+
+
+def test_user_cap_alone_gates_zone_without_zone_cap(quota_file, usage):
+    quota_file({
+        'unit': 'chips',
+        'per_user_queued_resources': {
+            'default': {
+                'default': 1
+            }
+        },
+    })
+    usage['clusters'] = [_owned('w1', 'bob', 'w1-abcd')]
+    usage['queued']['us-central2-b'] = (40, {'w1-abcd': 1})
+    with pytest.raises(exceptions.ExecutionPausedError,
+                       match='bob at 1/1, zone at 40/-'):
+        _apply(_queued_request('bob', _queued_task(zone='us-central2-b')))
+    _apply(_queued_request('carol', _queued_task(zone='us-central2-b')))
