@@ -1428,3 +1428,38 @@ def test_unavailable_zone_is_not_gated(quota_file, usage):
     with pytest.raises(exceptions.ExecutionPausedError,
                        match='Failed to list the queued resources'):
         _apply(_queued_request('bob', _queued_task(zone='us-central2-b')))
+
+
+def test_job_cluster_launch_is_gated_on_queued_resources_only(
+        quota_file, usage):
+    quota_file({
+        **_PER_USER_QUEUED_LIMITS, 'pool': {
+            'v4-spot': 4
+        },
+        'per_user': {
+            'default': {
+                'v4-spot': 4
+            }
+        }
+    })
+    usage['clusters'] = [_owned('w1', 'bob', 'w1-abcd')]
+    usage['queued']['us-central2-b'] = (10, {'w1-abcd': _waiting(10)})
+    launch_cluster = request_names.AdminPolicyRequestName.JOBS_LAUNCH_CLUSTER
+    request = _queued_request('bob', _queued_task(zone='us-central2-b'))
+    request.request_name = launch_cluster
+    # The zone is full: a job's cluster launch (a job back from a reclaim or
+    # a preemption) waits like any other launch.
+    with pytest.raises(exceptions.ExecutionPausedError, match='zone at 10/10'):
+        _apply(request)
+    # With room, it is admitted without being gated on TPU shares, though
+    # bob's v4-spot share is already in use: the job's submission was gated.
+    usage['queued']['us-central2-b'] = (1, {'w1-abcd': _waiting()})
+    usage['clusters'].append(_cluster('bob', {'tpu-v4-8': 1}, name='w2'))
+    usage['clusters'][-1]['handle'].launched_resources.use_spot = True
+    _apply(request)
+    assert usage['admitted'][-1]['demand'] == {}
+    # A job's submission is not gated on queued resources.
+    request.request_name = request_names.AdminPolicyRequestName.JOBS_LAUNCH
+    usage['queued']['us-central2-b'] = (10, {'w1-abcd': _waiting(10)})
+    with pytest.raises(exceptions.ExecutionPausedError, match='v4-spot'):
+        _apply(request)

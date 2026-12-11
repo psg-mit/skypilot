@@ -83,6 +83,10 @@ Compute Engine API count the same way.
 
 Gated requests are ``sky launch``, ``sky jobs launch`` and the worker and
 replica launches that the pool and serve controllers send to the API server.
+Queued-resource requests are gated where they are created: at ``sky launch``,
+at a pool worker or service replica launch, and at a jobs controller's launch
+of a job's cluster, which also gates a job that comes back after a reclaim
+or a preemption.
 A managed-job request targeting a pool needs no additional allocation and is
 not gated: its pool workers remain gated when they launch. This exemption uses
 the server's typed request receipt, not task metadata supplied by a client.
@@ -144,6 +148,15 @@ _CLUSTER_NAME_LABEL = 'ray-cluster-name'
 _GATED_REQUESTS = (
     request_names.AdminPolicyRequestName.CLUSTER_LAUNCH,
     request_names.AdminPolicyRequestName.JOBS_LAUNCH,
+    request_names.AdminPolicyRequestName.SERVE_LAUNCH_REPLICA,
+)
+# Requests gated on queued resources: the launches that create a cluster and
+# so its requests, including a jobs controller's launch of a job's cluster,
+# which is how a reclaimed or preempted job comes back. A job's submission
+# creates no request of its own, so it is not among them.
+_QUEUED_GATED_REQUESTS = (
+    request_names.AdminPolicyRequestName.CLUSTER_LAUNCH,
+    request_names.AdminPolicyRequestName.JOBS_LAUNCH_CLUSTER,
     request_names.AdminPolicyRequestName.SERVE_LAUNCH_REPLICA,
 )
 # Requests that define a pool or a service. Their workers are gated one by
@@ -773,16 +786,22 @@ class TPUQuotaPolicy(admin_policy.AdminPolicy):
         if _is_pool_job_request(user_request):
             return passthrough
         gated = user_request.request_name in _GATED_REQUESTS
+        queued_gated = user_request.request_name in _QUEUED_GATED_REQUESTS
         defines_workers = (user_request.request_name
                            in _WORKER_DEFINING_REQUESTS)
-        if not gated and not defines_workers:
+        if not gated and not queued_gated and not defines_workers:
             return passthrough
         quota = load_quota()
         if quota is None:
             return passthrough
-        demand = quota.fold(task_demand(user_request.task, quota.unit))
+        demand: Usage = {}
+        if gated or defines_workers:
+            # A job's cluster launch is not gated on TPU shares: the job's
+            # submission was, and the job keeps counting until its cluster
+            # is visible, so gating its cluster too would count it twice.
+            demand = quota.fold(task_demand(user_request.task, quota.unit))
         queued = None
-        if gated and quota.governs_queued_resources:
+        if queued_gated and quota.governs_queued_resources:
             try:
                 queued = task_queued_demand(user_request.task)
             except Exception as e:  # pylint: disable=broad-except
