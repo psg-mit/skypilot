@@ -67,10 +67,11 @@ that no live cluster owns counts against the zone only.
 GCP counts an active request for as long as its TPU runs, so a borrowed
 request would not come back on its own. With ``reclaim_queued_resources``, a
 user within their share who finds the zone full gets the borrowed requests
-back: ``sky.policies.tpu_quota_reclaim`` tears down borrowers' pool workers
-and managed-job clusters, waiting requests before running ones, and SkyPilot
-relaunches each one into a launch that this policy parks until the zone has
-room. A plain ``sky launch`` cluster is never reclaimed.
+back: ``sky.policies.tpu_quota_reclaim`` tears down borrowers' clusters,
+waiting requests before running ones. A pool worker or a managed job's
+cluster is relaunched by SkyPilot into a launch that this policy parks until
+the zone has room; any other cluster is relaunched by its owner, and parked
+the same way.
 
 Usage is counted from the clusters of all users that are UP or INIT,
 including the clusters that the jobs and serve controllers launch (managed job

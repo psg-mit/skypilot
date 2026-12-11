@@ -95,21 +95,24 @@ def test_classifier(monkeypatch):
     assert (worker.kind, worker.pool, worker.replica_id) == ('pool-worker',
                                                              'ellie-v4-spot', 7)
     assert classify(H('bob', 'job-12', 'x', [WAIT])).kind == 'job-cluster'
-    assert classify(H('bob', 'pooled-job', 'x', [WAIT])) is None
-    assert classify(H('bob', 'my-dev-box', 'x', [WAIT])) is None
+    # Any other cluster, such as one from `sky launch`, is reclaimable too.
+    assert classify(H('bob', 'pooled-job', 'x', [WAIT])).kind == 'cluster'
+    assert classify(H('bob', 'my-dev-box', 'x', [WAIT])).kind == 'cluster'
 
 
 def test_terminate_dispatch(monkeypatch):
     calls = []
     monkeypatch.setattr(reclaim_lib, '_terminate_pool_worker',
                         lambda pool, rid: calls.append(('pool', pool, rid)))
-    monkeypatch.setattr(reclaim_lib, '_terminate_job_cluster',
-                        lambda cluster: calls.append(('job', cluster)))
+    monkeypatch.setattr(reclaim_lib, '_terminate_cluster',
+                        lambda cluster: calls.append(('cluster', cluster)))
     reclaim_lib.terminate(
         reclaim_lib.Victim(H('b', 'w', 'x', [WAIT]), 'pool-worker', 'p', 3))
     reclaim_lib.terminate(
         reclaim_lib.Victim(H('b', 'j', 'x', [WAIT]), 'job-cluster'))
-    assert calls == [('pool', 'p', 3), ('job', 'j')]
+    reclaim_lib.terminate(
+        reclaim_lib.Victim(H('b', 'c', 'x', [WAIT]), 'cluster'))
+    assert calls == [('pool', 'p', 3), ('cluster', 'j'), ('cluster', 'c')]
 
 
 def test_terminate_pool_worker_posts_to_controller(monkeypatch):
@@ -134,7 +137,7 @@ def test_terminate_pool_worker_posts_to_controller(monkeypatch):
         reclaim_lib._terminate_pool_worker('pool', 4)  # pylint: disable=protected-access
 
 
-def test_terminate_job_cluster_runs_in_background(monkeypatch):
+def test_terminate_cluster_runs_in_background(monkeypatch):
     # pylint: disable=import-outside-toplevel
     from sky.jobs import utils as managed_job_utils
     done = []
@@ -153,7 +156,7 @@ def test_terminate_job_cluster_runs_in_background(monkeypatch):
             self.target()
 
     monkeypatch.setattr(reclaim_lib.threading, 'Thread', FakeThread)
-    reclaim_lib._terminate_job_cluster('job-12')  # pylint: disable=protected-access
+    reclaim_lib._terminate_cluster('job-12')  # pylint: disable=protected-access
     assert started == ['tpu-reclaim-job-12']
     assert done == ['job-12']
 
