@@ -14,13 +14,17 @@ import filelock
 
 from sky import sky_logging
 from sky.policies import tpu_quota
+from sky.policies import tpu_quota_reclaim
 from sky.utils import common_utils
 from sky.utils import yaml_utils
 
 logger = sky_logging.init_logger(__name__)
 
 QUOTA_FILE_KEYS = ('unit', 'pool', 'per_user', 'queued_resources',
-                   'per_user_queued_resources')
+                   'per_user_queued_resources', 'reclaim_queued_resources')
+# The keys whose value is a mapping.
+_MAPPING_KEYS = ('pool', 'per_user', 'queued_resources',
+                 'per_user_queued_resources')
 # The services whose quotas govern TPUs: the TPU API (TPU VMs and queued
 # resources) and Compute Engine (TPU slices of the Compute Engine API).
 GCP_QUOTA_SERVICES = ('tpu.googleapis.com', 'compute.googleapis.com')
@@ -58,7 +62,7 @@ def parse_quota(content: str) -> tpu_quota.Quota:
     if unknown:
         raise ValueError(f'Unknown keys in the quota file: {unknown}. '
                          f'Expected only {list(QUOTA_FILE_KEYS)}.')
-    for section in QUOTA_FILE_KEYS[1:]:
+    for section in _MAPPING_KEYS:
         value = config.get(section)
         if value is not None and not isinstance(value, dict):
             raise ValueError(f'`{section}` must be a mapping.')
@@ -150,11 +154,15 @@ def _default_queued_user_limit(quota: tpu_quota.Quota,
 
 
 def _queued_rows(quota: tpu_quota.Quota) -> List[Dict[str, Any]]:
-    """Each zone's requests against its cap, and each user's against theirs.
+    """Each zone's requests against its cap, and each user's against their
+    share.
 
     ``unowned`` is the requests that count in the zone's total but against no
-    user: those no live cluster owns.
+    user: those no live cluster owns. ``reclaiming`` is the borrowed clusters
+    being torn down for users within their share, and the requests each
+    holds.
     """
+    reclaims = tpu_quota_reclaim.load_reclaims()
     rows = []
     for zone in _queued_zones(quota):
         row: Dict[str, Any] = {
@@ -164,6 +172,15 @@ def _queued_rows(quota: tpu_quota.Quota) -> List[Dict[str, Any]]:
             'used': None,
             'unowned': None,
             'users': {},
+            'reclaiming': {
+                cluster: {
+                    'user': entry.get('user'),
+                    'for_user': entry.get('for_user'),
+                    'count': entry.get('count'),
+                }
+                for cluster, entry in sorted(reclaims.items())
+                if entry.get('zone') == zone
+            },
             'error': None,
         }
         try:
@@ -276,6 +293,7 @@ def quota_report() -> Dict[str, Any]:
         'pool': [],
         'per_user': {},
         'per_user_queued_resources': {},
+        'reclaim_queued_resources': False,
         'usage_by_user': {},
         'usage_error': None,
         'queued_resources': [],
@@ -294,6 +312,7 @@ def quota_report() -> Dict[str, Any]:
     report['unit'] = quota.unit
     report['per_user'] = quota.per_user
     report['per_user_queued_resources'] = quota.per_user_queued_resources
+    report['reclaim_queued_resources'] = quota.reclaim_queued_resources
     try:
         pool = _pool_rows(quota)
         report['pool'] = pool['rows']

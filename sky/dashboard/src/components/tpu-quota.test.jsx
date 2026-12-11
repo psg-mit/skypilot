@@ -29,6 +29,7 @@ import {
   TpuQuota,
   describeKey,
   formatQueuedUsers,
+  formatReclaiming,
   usageFraction,
 } from '@/components/tpu-quota';
 
@@ -64,6 +65,7 @@ const report = (overrides = {}) => ({
       used: 50,
       unowned: 48,
       users: { alice: { used: 2, limit: 25 } },
+      reclaiming: { w7: { user: 'bob', for_user: 'alice', count: 1 } },
       error: null,
     },
   ],
@@ -99,7 +101,14 @@ test('usageFraction clamps and handles unknowns', () => {
   expect(usageFraction(4, null)).toBeNull();
 });
 
-test('formatQueuedUsers lists caps and requests no cluster owns', () => {
+test('formatReclaiming names each borrowed cluster being reclaimed', () => {
+  expect(
+    formatReclaiming({ w7: { user: 'alice', for_user: 'carol', count: 1 } })
+  ).toBe('Reclaiming w7 (alice, for carol)');
+  expect(formatReclaiming({})).toBe('');
+});
+
+test('formatQueuedUsers lists shares and requests no cluster owns', () => {
   expect(
     formatQueuedUsers(
       { a: { used: 2, limit: 25 }, b: { used: 1, limit: null } },
@@ -121,6 +130,8 @@ test('shows the quota, zones and GCP limits read-only for a non-admin', async ()
     screen.getByText('us-central2-b', { selector: 'td.font-mono' })
   ).toBeTruthy();
   expect(screen.getByText('50 / 50')).toBeTruthy();
+  expect(screen.getByText('Reclaiming w7 (bob, for alice)')).toBeTruthy();
+  expect(screen.getByText(/Reclaiming is off/)).toBeTruthy();
   expect(screen.getByText('alice: 2/25, no live cluster: 48')).toBeTruthy();
   expect(screen.getByText('queued requests, us-central2-b')).toBeTruthy();
   expect(screen.getByText('Preemptible TPU-V4 pod cores')).toBeTruthy();

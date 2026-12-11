@@ -7,6 +7,7 @@ from unittest import mock
 import pytest
 
 from sky.policies import tpu_quota
+from sky.policies import tpu_quota_reclaim
 from sky.policies import tpu_quota_report
 from sky.utils import status_lib
 
@@ -24,6 +25,7 @@ queued_resources:
 per_user_queued_resources:
   default: {default: 12, europe-west4-a: 50}
   alice: {us-central2-b: 25}
+reclaim_queued_resources: true
 """
 
 
@@ -80,6 +82,7 @@ def _cluster(user, acc, use_spot, zone=None, queued=False, name='c'):
     ('per_user_queued_resources: {bob: 4}\n',
      '`per_user_queued_resources.bob` must be'),
     ('per_user_queued_resources: {default: {default: -1}}\n', 'is negative'),
+    ('reclaim_queued_resources: yes please\n', 'true or false'),
 ])
 def test_parse_quota_rejects(content, message):
     with pytest.raises(ValueError, match=message):
@@ -109,7 +112,7 @@ def test_report_with_invalid_file(quota_path, no_gcp):
     assert report['content'] == 'pool: {v4: -1}\n'
 
 
-def test_report_usage_and_zones(quota_path, no_gcp, monkeypatch):
+def test_report_usage_and_zones(quota_path, no_gcp, monkeypatch, tmp_path):
     quota_path.write_text(_FILE)
     clusters = [
         _cluster('alice', 'tpu-v4-8', True, 'us-central2-b', True, 'a'),
@@ -120,13 +123,17 @@ def test_report_usage_and_zones(quota_path, no_gcp, monkeypatch):
     monkeypatch.setattr(tpu_quota, '_cluster_records', lambda: clusters)
     monkeypatch.setattr(tpu_quota, '_job_records', lambda: [])
     monkeypatch.setattr(tpu_quota, '_running_requests', lambda: [])
+    reclaims = tmp_path / 'reclaims.json'
+    reclaims.write_text('{"b": {"zone": "us-central2-b", "user": "alice", '
+                        '"for_user": "carol", "count": 1, "started_at": 0}}')
+    monkeypatch.setattr(tpu_quota_reclaim, 'RECLAIMS_FILE', str(reclaims))
     listed = {
         'us-central2-b': (50, {
-            'a-abcd': 1,
-            'b-abcd': 1
+            'a-abcd': ['ACTIVE'],
+            'b-abcd': ['WAITING_FOR_RESOURCES']
         }),
         'us-east5-b': (3, {
-            'd-abcd': 1
+            'd-abcd': ['ACTIVE']
         }),
         'europe-west4-a': (7, {}),
     }
@@ -165,6 +172,7 @@ def test_report_usage_and_zones(quota_path, no_gcp, monkeypatch):
     assert report['per_user']['alice'] == {'v4-spot': 64}
     # The named zone and the zones of live queued-resource clusters; the
     # on-demand cluster without a queued resource adds no zone of its own.
+    assert report['reclaim_queued_resources'] is True
     assert report['per_user_queued_resources']['alice'] == {'us-central2-b': 25}
     # Requests no live cluster owns count in `unowned`, against no user.
     assert report['queued_resources'] == [
@@ -175,6 +183,7 @@ def test_report_usage_and_zones(quota_path, no_gcp, monkeypatch):
             'used': 7,
             'unowned': 7,
             'users': {},
+            'reclaiming': {},
             'error': None
         },
         {
@@ -187,6 +196,13 @@ def test_report_usage_and_zones(quota_path, no_gcp, monkeypatch):
                 'alice': {
                     'used': 2,
                     'limit': 25
+                }
+            },
+            'reclaiming': {
+                'b': {
+                    'user': 'alice',
+                    'for_user': 'carol',
+                    'count': 1
                 }
             },
             'error': None
@@ -203,6 +219,7 @@ def test_report_usage_and_zones(quota_path, no_gcp, monkeypatch):
                     'limit': 12
                 }
             },
+            'reclaiming': {},
             'error': None
         },
     ]
