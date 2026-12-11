@@ -107,6 +107,37 @@ def apply_and_use_config_in_current_request(
         yield dag
 
 
+# Launches that the jobs and serve controllers send to the API server.
+_CONTROLLER_LAUNCH_REQUESTS = (
+    request_names.AdminPolicyRequestName.JOBS_LAUNCH_CLUSTER,
+    request_names.AdminPolicyRequestName.SERVE_LAUNCH_REPLICA,
+)
+
+
+def _server_policy_for_controller_launch(
+    request_name: request_names.AdminPolicyRequestName
+) -> Optional[admin_policy.PolicyInterface]:
+    """The API server's own policy, for a launch a controller sent.
+
+    A controller's config has no 'admin_policy' (see
+    `controller_utils.shared_controller_vars_to_fill`), and its launches carry
+    that config, so the request-scoped config names no policy. Only a policy
+    that opts in with `applies_to_controller_launches` is applied, so a policy
+    written for user requests alone is not applied a second time.
+    """
+    if (request_name not in _CONTROLLER_LAUNCH_REQUESTS or
+            not common_utils.is_in_request_context()):
+        return None
+    location = skypilot_config.get_server_config().get_nested(('admin_policy',),
+                                                              None)
+    if location is None or _is_url(location):
+        return None
+    policy = _get_policy_impl(location)
+    if not getattr(policy, 'applies_to_controller_launches', False):
+        return None
+    return policy
+
+
 def apply(
     entrypoint: Union['dag_lib.Dag', 'task_lib.Task'],
     request_name: request_names.AdminPolicyRequestName,
@@ -137,6 +168,8 @@ def apply(
 
     policy_location = skypilot_config.get_nested(('admin_policy',), None)
     policy = _get_policy_impl(policy_location)
+    if policy is None and not at_client_side:
+        policy = _server_policy_for_controller_launch(request_name)
     if policy is None:
         return dag, skypilot_config.resolved_config()
 

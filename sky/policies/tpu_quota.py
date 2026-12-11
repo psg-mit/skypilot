@@ -793,6 +793,11 @@ class TPUQuotaPolicy(admin_policy.AdminPolicy):
     See the module docstring for the quota file format and the semantics.
     """
 
+    # Pool workers and jobs' clusters are launched by the controllers, whose
+    # requests carry a config without 'admin_policy'; they are gated only if
+    # the API server applies this policy to them from its own config.
+    applies_to_controller_launches = True
+
     @classmethod
     def validate_and_mutate(
         cls, user_request: admin_policy.UserRequest
