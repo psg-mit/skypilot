@@ -8,7 +8,6 @@ from unittest import mock
 import pytest
 
 from sky.policies import tpu_quota
-from sky.policies import tpu_quota_reclaim
 from sky.policies import tpu_quota_report
 from sky.utils import status_lib
 
@@ -130,7 +129,7 @@ def test_report_usage_and_zones(quota_path, no_gcp, monkeypatch, tmp_path):
     reclaims = tmp_path / 'reclaims.json'
     reclaims.write_text('{"b": {"zone": "us-central2-b", "user": "alice", '
                         '"for_user": "carol", "count": 1, "started_at": 0}}')
-    monkeypatch.setattr(tpu_quota_reclaim, 'RECLAIMS_FILE', str(reclaims))
+    monkeypatch.setattr(tpu_quota, 'RECLAIMS_FILE', str(reclaims))
     listed = {
         'us-central2-b': (50, {
             'a-abcd': ['ACTIVE'],

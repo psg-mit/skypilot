@@ -18,7 +18,6 @@ import filelock
 from sky import sky_logging
 from sky.policies import tpu_quota
 from sky.policies import tpu_quota_check
-from sky.policies import tpu_quota_reclaim
 from sky.utils import common_utils
 from sky.utils import yaml_utils
 
@@ -194,7 +193,7 @@ def _queued_rows(quota: tpu_quota.Quota,
     being torn down for users within their share, and the requests each
     holds.
     """
-    reclaims = tpu_quota_reclaim.load_reclaims()
+    reclaims = tpu_quota.load_reclaims()
     rows = []
     for zone in _queued_zones(quota, gcp_zones):
         row: Dict[str, Any] = {
