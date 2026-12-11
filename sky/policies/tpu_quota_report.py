@@ -18,6 +18,7 @@ import filelock
 from sky import sky_logging
 from sky.policies import tpu_quota
 from sky.policies import tpu_quota_check
+from sky.policies import tpu_quota_reclaim
 from sky.utils import common_utils
 from sky.utils import yaml_utils
 
@@ -185,11 +186,15 @@ def _default_queued_user_limit(quota: tpu_quota.Quota,
 
 def _queued_rows(quota: tpu_quota.Quota,
                  gcp_zones: Set[str]) -> List[Dict[str, Any]]:
-    """Each zone's requests against its cap, and each user's against theirs.
+    """Each zone's requests against its cap, and each user's against their
+    share.
 
     ``unowned`` is the requests that count in the zone's total but against no
-    user: those no live cluster owns.
+    user: those no live cluster owns. ``reclaiming`` is the borrowed clusters
+    being torn down for users within their share, and the requests each
+    holds.
     """
+    reclaims = tpu_quota_reclaim.load_reclaims()
     rows = []
     for zone in _queued_zones(quota, gcp_zones):
         row: Dict[str, Any] = {
@@ -199,6 +204,15 @@ def _queued_rows(quota: tpu_quota.Quota,
             'used': None,
             'unowned': None,
             'users': {},
+            'reclaiming': {
+                cluster: {
+                    'user': entry.get('user'),
+                    'for_user': entry.get('for_user'),
+                    'count': entry.get('count'),
+                }
+                for cluster, entry in sorted(reclaims.items())
+                if entry.get('zone') == zone
+            },
             'error': None,
         }
         try:
@@ -353,6 +367,7 @@ def quota_report() -> Dict[str, Any]:
         'pool': [],
         'per_user': {},
         'per_user_queued_resources': {},
+        'reclaim_queued_resources': False,
         'usage_by_user': {},
         'usage_error': None,
         'queued_resources': [],
@@ -377,6 +392,7 @@ def quota_report() -> Dict[str, Any]:
     report['unit'] = quota.unit
     report['per_user'] = quota.per_user
     report['per_user_queued_resources'] = quota.per_user_queued_resources
+    report['reclaim_queued_resources'] = quota.reclaim_queued_resources
     try:
         pool = _pool_rows(quota)
         report['pool'] = pool['rows']

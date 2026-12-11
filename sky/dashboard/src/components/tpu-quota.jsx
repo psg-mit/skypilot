@@ -241,7 +241,7 @@ OverridesTable.propTypes = {
 };
 
 // 'alice: 2/25, bob: 1/12, no live cluster: 48' -- each user's requests
-// against their cap, then the requests no live cluster owns.
+// against their share, then the requests no live cluster owns.
 export function formatQueuedUsers(users, unowned) {
   const parts = Object.entries(users || {}).map(([user, entry]) =>
     entry.limit === null || entry.limit === undefined
@@ -250,6 +250,15 @@ export function formatQueuedUsers(users, unowned) {
   );
   if (unowned) parts.push(`no live cluster: ${unowned}`);
   return parts.length === 0 ? '-' : parts.join(', ');
+}
+
+// 'Reclaiming w7 (alice, for carol)' -- borrowed clusters being torn down
+// for users within their share; empty when there are none.
+export function formatReclaiming(reclaiming) {
+  const parts = Object.entries(reclaiming || {}).map(
+    ([cluster, entry]) => `${cluster} (${entry.user}, for ${entry.for_user})`
+  );
+  return parts.length === 0 ? '' : `Reclaiming ${parts.join(', ')}`;
 }
 
 function QueuedTable({ rows, checks }) {
@@ -267,7 +276,7 @@ function QueuedTable({ rows, checks }) {
           <TableHead>Zone</TableHead>
           <TableHead>Requests / zone limit</TableHead>
           <TableHead>GCP limit</TableHead>
-          <TableHead>Default per-user cap</TableHead>
+          <TableHead>Default per-user share</TableHead>
           <TableHead>Requests by user</TableHead>
           <TableHead>Note</TableHead>
         </TableRow>
@@ -293,6 +302,7 @@ function QueuedTable({ rows, checks }) {
             </TableCell>
             <TableCell className="text-sm text-gray-600">
               {row.error ||
+                formatReclaiming(row.reclaiming) ||
                 (row.limit === null || row.limit === undefined
                   ? 'Not governed'
                   : '')}
@@ -579,7 +589,16 @@ export function TpuQuota() {
           </SectionCard>
           <SectionCard
             title="Queued-resource requests"
-            description="TPU API requests per zone, waiting or active, spot or on-demand, as GCP lists them. Each user's requests are shown against their own cap."
+            description={
+              <>
+                TPU API requests per zone, waiting or active, spot or on-demand,
+                as GCP lists them. A user over their share borrows while the
+                zone has room.{' '}
+                {report.reclaim_queued_resources
+                  ? 'When a user within their share finds the zone full, borrowed requests are reclaimed: waiting ones first, then running pool workers and managed-job clusters, which SkyPilot relaunches into the queue.'
+                  : 'Reclaiming is off, so borrowed requests come back only when their clusters end.'}
+              </>
+            }
           >
             <QueuedTable
               rows={report.queued_resources}
