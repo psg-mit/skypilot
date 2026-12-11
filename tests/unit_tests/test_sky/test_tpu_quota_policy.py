@@ -151,7 +151,7 @@ def usage(monkeypatch):
         'running': [],
         'admitted': [],
         # zone -> (queued resources listed by GCP,
-        #          {owning cluster on cloud: its listed requests})
+        #          {owning cluster on cloud: its requests' states})
         'queued': {},
         'lock': _FakeLock(),
     }
@@ -1034,7 +1034,8 @@ def test_parks_when_zone_queue_is_full(quota_file, usage):
     with pytest.raises(exceptions.ExecutionPausedError) as exc_info:
         _apply(_queued_request('bob', _queued_task(zone='us-central2-b')))
     message = str(exc_info.value)
-    assert message.startswith('[tpu-quota queued-resources]')
+    assert message.startswith('[tpu-quota queued:us-central2-b under-share] '
+                              '[tpu-quota queued-resources]')
     assert 'us-central2-b: bob at 0/-, zone at 3/3' in message
     assert not usage['admitted']
     # A parked queued-resource request does not make borrowers yield.
@@ -1113,7 +1114,10 @@ def test_queued_usage_counts_unlisted_reservations(usage):
                         status=status_lib.ClusterStatus.INIT)
     unlisted['handle'].cluster_name_on_cloud = 'unlisted-abcd'
     usage['clusters'] = [listed, unlisted]
-    usage['queued']['us-central2-b'] = (4, {'listed-abcd': 1, 'orphan-1234': 3})
+    usage['queued']['us-central2-b'] = (4, {
+        'listed-abcd': ['ACTIVE'],
+        'orphan-1234': ['WAITING_FOR_RESOURCES'] * 3
+    })
 
     def running(request_id, cluster, zone='us-central2-b'):
         request = _running(request_id,
@@ -1144,6 +1148,9 @@ def test_zone_queued_resources_counts_every_request(monkeypatch):
     pages = [{
         'queuedResources': [
             {
+                'state': {
+                    'state': 'ACTIVE'
+                },
                 'tpu': {
                     'nodeSpec': [{
                         'node': {
@@ -1191,8 +1198,8 @@ def test_zone_queued_resources_counts_every_request(monkeypatch):
     monkeypatch.setattr(GCP, 'get_project_id', lambda *a, **k: 'proj')
     assert tpu_quota._zone_queued_resources(  # pylint: disable=protected-access
         'us-central2-b') == (3, {
-            'a-1': 1,
-            'b-2': 1
+            'a-1': ['ACTIVE'],
+            'b-2': ['']
         })
     queued_resources.list.assert_called_once_with(
         parent='projects/proj/locations/us-central2-b')
@@ -1230,6 +1237,12 @@ def test_queued_user_limit_fallbacks():
             }
         }
     }).governs_queued_resources
+    assert not quota.reclaim_queued_resources
+    assert tpu_quota.Quota.from_dict({
+        'reclaim_queued_resources': True
+    }).reclaim_queued_resources
+    with pytest.raises(ValueError, match='true or false'):
+        tpu_quota.Quota.from_dict({'reclaim_queued_resources': 'yes'})
 
 
 def _owned(name, user, name_on_cloud):
@@ -1238,52 +1251,147 @@ def _owned(name, user, name_on_cloud):
     return record
 
 
-def test_user_at_queued_cap_parks_while_zone_has_room(quota_file, usage):
+def _waiting(n=1):
+    return ['WAITING_FOR_RESOURCES'] * n
+
+
+def test_queued_snapshot_lists_holdings(usage):
+    usage['clusters'] = [
+        _owned('w1', 'bob', 'w1-abcd'),
+        _owned('w2', 'alice', 'w2-abcd'),
+    ]
+    usage['queued']['us-central2-b'] = (4, {
+        'w1-abcd': ['ACTIVE'],
+        'w2-abcd': _waiting(2),
+        'orphan': _waiting(),
+    })
+    used, by_user, holdings = tpu_quota.queued_snapshot('us-central2-b')
+    assert used == 4
+    assert by_user == {'bob': 1, 'alice': 2}
+    assert sorted((h.user, h.cluster, h.active) for h in holdings) == [
+        ('alice', 'w2', False),
+        ('bob', 'w1', True),
+    ]
+
+
+def test_user_over_share_borrows_while_zone_has_room(quota_file, usage):
     quota_file(_PER_USER_QUEUED_LIMITS)
     usage['clusters'] = [
         _owned('w1', 'bob', 'w1-abcd'),
         _owned('w2', 'bob', 'w2-abcd'),
     ]
     usage['queued']['us-central2-b'] = (3, {
-        'w1-abcd': 1,
-        'w2-abcd': 1,
-        'orphan': 1
+        'w1-abcd': _waiting(),
+        'w2-abcd': _waiting(),
+        'orphan': _waiting(),
     })
-    with pytest.raises(exceptions.ExecutionPausedError) as exc_info:
-        _apply(_queued_request('bob', _queued_task(zone='us-central2-b')))
-    assert 'us-central2-b: bob at 2/2, zone at 3/10' in str(exc_info.value)
-    # carol holds none and is admitted into the same zone.
     _apply(
-        _queued_request('carol',
+        _queued_request('bob',
                         _queued_task(zone='us-central2-b'),
-                        cluster_name='c1'))
+                        cluster_name='w3'))
     assert usage['admitted'][-1]['queued'] == {
         'zone': 'us-central2-b',
         'count': 1
     }
 
 
-def test_queued_cap_does_not_borrow(quota_file, usage):
+def test_borrower_yields_to_waiter_within_share(quota_file, usage):
     quota_file(_PER_USER_QUEUED_LIMITS)
-    # bob holds his 2 in an otherwise empty zone; the cap still holds.
     usage['clusters'] = [_owned('w1', 'bob', 'w1-abcd')]
-    usage['queued']['us-central2-b'] = (2, {'w1-abcd': 2})
-    with pytest.raises(exceptions.ExecutionPausedError):
+    usage['queued']['us-central2-b'] = (2, {'w1-abcd': _waiting(2)})
+    usage['parked'] = [
+        _parked('carol-id', '[tpu-quota queued:us-central2-b under-share] ...'),
+    ]
+    with pytest.raises(exceptions.ExecutionPausedError) as exc_info:
         _apply(_queued_request('bob', _queued_task(zone='us-central2-b')))
+    message = str(exc_info.value)
+    assert message.startswith('[tpu-quota queued:us-central2-b over-share]')
+    assert 'users within their share wait for this zone' in message
+    # A waiter for another zone does not make bob yield.
+    usage['parked'] = [
+        _parked('carol-id',
+                '[tpu-quota queued:europe-west4-a under-share] ...'),
+    ]
+    _apply(_queued_request('bob', _queued_task(zone='us-central2-b')))
 
 
-def test_user_reservations_count_against_user_cap(quota_file, usage):
+def test_reservations_count_against_user_share(quota_file, usage):
     quota_file(_PER_USER_QUEUED_LIMITS)
     request = _running('r1', user='bob', demand={}, cluster='w9')
     reservation = json.loads(request.status_msg[len('[tpu-quota admitted] '):])
     reservation['queued'] = {'zone': 'us-central2-b', 'count': 2}
     request.status_msg = f'[tpu-quota admitted] {json.dumps(reservation)}'
     usage['running'] = [request]
-    with pytest.raises(exceptions.ExecutionPausedError, match='bob at 2/2'):
+    usage['parked'] = [
+        _parked('carol-id', '[tpu-quota queued:us-central2-b under-share] ...'),
+    ]
+    with pytest.raises(exceptions.ExecutionPausedError,
+                       match='bob at 2/2, zone at 2/10'):
         _apply(_queued_request('bob', _queued_task(zone='us-central2-b')))
 
 
-def test_user_cap_alone_gates_zone_without_zone_cap(quota_file, usage):
+@pytest.fixture
+def reclaims(monkeypatch):
+    calls = []
+
+    def reclaim(zone, needed, holdings, by_user, share_of, for_user,
+                job_records):
+        calls.append({
+            'zone': zone,
+            'needed': needed,
+            'holdings': sorted(h.cluster for h in holdings),
+            'by_user': by_user,
+            'bob_share': share_of('bob'),
+            'for_user': for_user,
+        })
+        return needed
+
+    monkeypatch.setattr(tpu_quota.tpu_quota_reclaim, 'reclaim', reclaim)
+    return calls
+
+
+def test_waiter_within_share_reclaims_when_zone_full(quota_file, usage,
+                                                     reclaims):
+    quota_file({**_PER_USER_QUEUED_LIMITS, 'reclaim_queued_resources': True})
+    usage['clusters'] = [_owned('w1', 'bob', 'w1-abcd')]
+    usage['queued']['us-central2-b'] = (10, {
+        'w1-abcd': _waiting(4),
+        'orphan': _waiting(6)
+    })
+    with pytest.raises(exceptions.ExecutionPausedError) as exc_info:
+        _apply(_queued_request('carol', _queued_task(zone='us-central2-b')))
+    message = str(exc_info.value)
+    assert message.startswith('[tpu-quota queued:us-central2-b under-share]')
+    assert 'reclaiming 1 borrowed request(s) in us-central2-b' in message
+    assert reclaims == [{
+        'zone': 'us-central2-b',
+        'needed': 1,
+        'holdings': ['w1'],
+        'by_user': {
+            'bob': 4
+        },
+        'bob_share': 2,
+        'for_user': 'carol',
+    }]
+    assert not usage['admitted']
+
+
+def test_no_reclaim_when_disabled_or_over_share(quota_file, usage, reclaims):
+    quota_file(_PER_USER_QUEUED_LIMITS)
+    usage['clusters'] = [_owned('w1', 'bob', 'w1-abcd')]
+    usage['queued']['us-central2-b'] = (10, {'w1-abcd': _waiting(10)})
+    with pytest.raises(exceptions.ExecutionPausedError):
+        _apply(_queued_request('carol', _queued_task(zone='us-central2-b')))
+    assert not reclaims
+    # bob is over his share, so a full zone does not reclaim for him.
+    quota_file({**_PER_USER_QUEUED_LIMITS, 'reclaim_queued_resources': True})
+    with pytest.raises(exceptions.ExecutionPausedError,
+                       match='queued:us-central2-b over-share'):
+        _apply(_queued_request('bob', _queued_task(zone='us-central2-b')))
+    assert not reclaims
+
+
+def test_share_alone_gates_zone_without_zone_cap(quota_file, usage):
     quota_file({
         'unit': 'chips',
         'per_user_queued_resources': {
@@ -1293,8 +1401,12 @@ def test_user_cap_alone_gates_zone_without_zone_cap(quota_file, usage):
         },
     })
     usage['clusters'] = [_owned('w1', 'bob', 'w1-abcd')]
-    usage['queued']['us-central2-b'] = (40, {'w1-abcd': 1})
+    usage['queued']['us-central2-b'] = (40, {'w1-abcd': _waiting()})
+    # No zone cap: bob borrows freely unless someone within their share waits.
+    _apply(_queued_request('bob', _queued_task(zone='us-central2-b')))
+    usage['parked'] = [
+        _parked('carol-id', '[tpu-quota queued:us-central2-b under-share] ...'),
+    ]
     with pytest.raises(exceptions.ExecutionPausedError,
                        match='bob at 1/1, zone at 40/-'):
         _apply(_queued_request('bob', _queued_task(zone='us-central2-b')))
-    _apply(_queued_request('carol', _queued_task(zone='us-central2-b')))

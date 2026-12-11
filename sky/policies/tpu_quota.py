@@ -23,9 +23,10 @@ the file changes the quota without restarting the API server:
     queued_resources:    # TPU API queued-resource requests per zone
       default: 50
       europe-west4-a: 200
-    per_user_queued_resources:  # each user's cap on them per zone
+    per_user_queued_resources:  # each user's share of them per zone
       default: {default: 12, europe-west4-a: 50}
       alice: {default: 25}
+    reclaim_queued_resources: true  # take borrowed requests back
 
 Families are the version token of the accelerator name: ``tpu-v5p-8`` is
 ``v5p``, ``tpu-v5litepod-4`` is ``v5litepod``, ``tpu-v6e-8`` is ``v6e``.
@@ -53,16 +54,23 @@ names its zone, or a region whose TPU zones the catalog lists; it is parked
 only when every candidate zone is full, and a launch with no zone or region,
 or with several candidate resources, is not gated by this cap.
 
-``per_user_queued_resources`` caps each user's queued-resource requests per
-zone, so one user cannot hold every request a zone allows. A user's limit for
-a zone is, in order, their own entry's zone key, their own entry's
-``default``, the ``default`` entry's zone key, and the ``default`` entry's
-``default``; a user with none of these has only the zone's cap. Unlike the
-TPU shares, this cap is hard: GCP counts an active request as long as its
-TPU runs, so a borrowed request would not come back until the borrower's
-cluster went down. A request counts against the user who owns the cluster
-named by its nodes' cluster-name label; a request that no live cluster owns
-counts against the zone only.
+``per_user_queued_resources`` gives each user a share of a zone's
+queued-resource requests. A user's share of a zone is, in order, their own
+entry's zone key, their own entry's ``default``, the ``default`` entry's zone
+key, and the ``default`` entry's ``default``; a user with none of these has
+only the zone's cap. As with the TPU shares, a user over their share still
+gets a request while the zone has room (borrowing), and yields to users
+within their share who wait for the same zone. A request counts against the
+user who owns the cluster named by its nodes' cluster-name label; a request
+that no live cluster owns counts against the zone only.
+
+GCP counts an active request for as long as its TPU runs, so a borrowed
+request would not come back on its own. With ``reclaim_queued_resources``, a
+user within their share who finds the zone full gets the borrowed requests
+back: ``sky.policies.tpu_quota_reclaim`` tears down borrowers' pool workers
+and managed-job clusters, waiting requests before running ones, and SkyPilot
+relaunches each one into a launch that this policy parks until the zone has
+room. A plain ``sky launch`` cluster is never reclaimed.
 
 Usage is counted from the clusters of all users that are UP or INIT,
 including the clusters that the jobs and serve controllers launch (managed job
@@ -106,6 +114,7 @@ from sky import sky_logging
 from sky.backends import backend_utils
 from sky.jobs import state as managed_job_state
 from sky.jobs.server import core as managed_jobs_core
+from sky.policies import tpu_quota_reclaim
 from sky.server.requests import payloads
 from sky.server.requests import request_names
 from sky.server.requests import requests as api_requests
@@ -180,6 +189,7 @@ class Quota:
     queued_resources: Dict[str, int] = dataclasses.field(default_factory=dict)
     per_user_queued_resources: Dict[str, Dict[str, int]] = dataclasses.field(
         default_factory=dict)
+    reclaim_queued_resources: bool = False
 
     @classmethod
     def from_dict(cls, config: Dict[str, Any]) -> 'Quota':
@@ -201,11 +211,16 @@ class Quota:
             for user, limits in (
                 config.get('per_user_queued_resources') or {}).items()
         }
+        reclaim = config.get('reclaim_queued_resources', False)
+        if not isinstance(reclaim, bool):
+            raise ValueError('reclaim_queued_resources must be true or false, '
+                             f'got {reclaim!r}.')
         return cls(unit=unit,
                    pool=pool,
                    per_user=per_user,
                    queued_resources=queued,
-                   per_user_queued_resources=per_user_queued)
+                   per_user_queued_resources=per_user_queued,
+                   reclaim_queued_resources=reclaim)
 
     def user_limit(self, user: str, key: str) -> int:
         """The user's share of a quota key, falling back to default and pool."""
@@ -245,7 +260,7 @@ class Quota:
         return self.queued_resources.get(DEFAULT_ZONE_KEY)
 
     def queued_user_limit(self, user: str, zone: str) -> Optional[int]:
-        """The user's cap on queued-resource requests in a zone, or None."""
+        """The user's share of queued-resource requests in a zone, or None."""
         for limits in (self.per_user_queued_resources.get(user),
                        self.per_user_queued_resources.get('default')):
             if limits is None:
@@ -609,8 +624,8 @@ def pending_reservations(visible_clusters: Set[str],
     ]
 
 
-def _zone_queued_resources(zone: str) -> Tuple[int, Dict[str, int]]:
-    """The zone's queued-resource requests, and how many each cluster owns.
+def _zone_queued_resources(zone: str) -> Tuple[int, Dict[str, List[str]]]:
+    """The zone's queued-resource requests, and the states of each cluster's.
 
     Lists every request in the zone, whatever its state and owner, since GCP
     counts all of them against the zone's limit. A request's owner is the
@@ -624,7 +639,7 @@ def _zone_queued_resources(zone: str) -> Tuple[int, Dict[str, int]]:
     ).locations().queuedResources()
     request = resources.list(parent=f'projects/{project_id}/locations/{zone}')
     count = 0
-    owners: Dict[str, int] = {}
+    owners: Dict[str, List[str]] = {}
     while request is not None:
         response = request.execute(num_retries=2)
         if response.get('unreachable'):
@@ -636,14 +651,18 @@ def _zone_queued_resources(zone: str) -> Tuple[int, Dict[str, int]]:
                 owner = spec.get('node', {}).get('labels',
                                                  {}).get(_CLUSTER_NAME_LABEL)
                 if owner:
-                    owners[owner] = owners.get(owner, 0) + 1
+                    owners.setdefault(owner, []).append(
+                        resource.get('state', {}).get('state', ''))
                     break
         request = resources.list_next(request, response)
     return count, owners
 
 
-def queued_usage(zone: str) -> Tuple[int, Dict[str, int]]:
-    """The queued-resource requests in a zone, in total and per user.
+def queued_snapshot(
+        zone: str
+) -> Tuple[int, Dict[str, int], List[tpu_quota_reclaim.Holding]]:
+    """The queued-resource requests in a zone: in total, per user, and per
+    live cluster that owns some.
 
     GCP's list of the zone's requests, plus the requests of admitted launches
     whose cluster has none listed yet. A listed request counts against the
@@ -666,11 +685,17 @@ def queued_usage(zone: str) -> Tuple[int, Dict[str, int]]:
             continue
         names_on_cloud[str(record.get('name'))] = name_on_cloud
         users_on_cloud[name_on_cloud] = str(record.get('user_name') or '')
+    clusters_on_cloud = {v: k for k, v in names_on_cloud.items()}
     by_user: Dict[str, int] = {}
-    for name_on_cloud, owned in owners.items():
+    holdings: List[tpu_quota_reclaim.Holding] = []
+    for name_on_cloud, states in owners.items():
         user = users_on_cloud.get(name_on_cloud)
         if user is not None:
-            by_user[user] = by_user.get(user, 0) + owned
+            by_user[user] = by_user.get(user, 0) + len(states)
+            holdings.append(
+                tpu_quota_reclaim.Holding(user,
+                                          clusters_on_cloud[name_on_cloud],
+                                          name_on_cloud, states))
     for reservation in admitted_reservations():
         queued = reservation.get('queued')
         if not queued or queued.get('zone') != zone:
@@ -682,6 +707,12 @@ def queued_usage(zone: str) -> Tuple[int, Dict[str, int]]:
         user = str(reservation.get('user') or '')
         count += amount
         by_user[user] = by_user.get(user, 0) + amount
+    return count, by_user, holdings
+
+
+def queued_usage(zone: str) -> Tuple[int, Dict[str, int]]:
+    """The queued-resource requests in a zone, in total and per user."""
+    count, by_user, _ = queued_snapshot(zone)
     return count, by_user
 
 
@@ -802,7 +833,8 @@ class TPUQuotaPolicy(admin_policy.AdminPolicy):
                 logger.info(f'User {user} borrows {amount} {family} '
                             f'{quota.unit}: {mine} + {amount} > share {limit}, '
                             f'pool {used} + {amount} <= {pool}.')
-        queued_reservation = cls._admit_queued(user, quota, queued)
+        queued_reservation = cls._admit_queued(user, user_request.user.id,
+                                               quota, queued)
         cluster_name = None
         if user_request.request_options is not None:
             cluster_name = user_request.request_options.cluster_name
@@ -815,11 +847,16 @@ class TPUQuotaPolicy(admin_policy.AdminPolicy):
 
     @classmethod
     def _admit_queued(
-            cls, user: str, quota: Quota,
+            cls, user: str, user_id: str, quota: Quota,
             queued: Optional[QueuedDemand]) -> Optional[Dict[str, Any]]:
         """Parks the request unless a candidate zone has room for its queued
-        resources. Returns the reservation to record, which names the zone
+        resources; returns the reservation to record, which names the zone
         only when there is a single candidate.
+
+        Within their share, a user waiting for a full zone has borrowed
+        requests reclaimed for them (with ``reclaim_queued_resources``). Over
+        their share, a user borrows while the zone has room, and yields to
+        users within their share who wait for the same zone.
         """
         if queued is None:
             return None
@@ -829,26 +866,45 @@ class TPUQuotaPolicy(admin_policy.AdminPolicy):
                 quota.queued_user_limit(user, zone) is None for zone in zones):
             # The launch can land in a zone that is not governed.
             return None
-        full = []
+        reasons = []
+        reclaim_in = None
         for zone in zones:
             limit = quota.queued_limit(zone)
-            user_limit = quota.queued_user_limit(user, zone)
-            used, by_user = queued_usage(zone)
+            share = quota.queued_user_limit(user, zone)
+            used, by_user, holdings = queued_snapshot(zone)
             mine = by_user.get(user, 0)
-            zone_fits = limit is None or used + count <= limit
-            user_fits = user_limit is None or mine + count <= user_limit
-            if zone_fits and user_fits:
-                break
-            full.append(f'{zone}: {user} at {mine}/'
-                        f'{"-" if user_limit is None else user_limit}, '
-                        f'zone at {used}/{"-" if limit is None else limit}')
-        else:
-            cls.park(f'[tpu-quota queued-resources] {user} waits for {count} '
-                     'queued-resource request(s): no candidate zone has room '
-                     f'({"; ".join(full)}).')
-        if len(zones) != 1:
-            return None
-        return {'zone': zones[0], 'count': count}
+            over_share = share is not None and mine + count > share
+            family = f'queued:{zone}'
+            marker = _waiting_marker(family, over_share)
+            state = (f'{user} at {mine}/{"-" if share is None else share}, '
+                     f'zone at {used}/{"-" if limit is None else limit}')
+            if limit is not None and used + count > limit:
+                reasons.append((marker, f'{zone}: {state}'))
+                if not over_share and reclaim_in is None:
+                    reclaim_in = (zone, used + count - limit, holdings, by_user)
+                continue
+            if over_share and under_share_waiters(family, user_id):
+                reasons.append((marker, f'{zone}: {state}; users within '
+                                'their share wait for this zone'))
+                continue
+            if over_share:
+                logger.info(f'User {user} borrows {count} queued-resource '
+                            f'request(s) in {zone}: {state}.')
+            if len(zones) != 1:
+                return None
+            return {'zone': zone, 'count': count}
+        details = '; '.join(reason for _, reason in reasons)
+        if reclaim_in is not None and quota.reclaim_queued_resources:
+            zone, needed, holdings, by_user = reclaim_in
+            reclaiming = tpu_quota_reclaim.reclaim(
+                zone, needed, holdings, by_user,
+                lambda other: quota.queued_user_limit(other, zone), user,
+                _job_records())
+            if reclaiming:
+                details += (f'; reclaiming {reclaiming} borrowed request(s) '
+                            f'in {zone}')
+        cls.park(f'{reasons[0][0]} [tpu-quota queued-resources] {user} waits '
+                 f'for {count} queued-resource request(s): {details}.')
 
     @staticmethod
     def park(message: str) -> NoReturn:
