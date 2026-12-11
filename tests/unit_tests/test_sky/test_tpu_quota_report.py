@@ -77,6 +77,9 @@ def _cluster(user, acc, use_spot, zone=None, queued=False, name='c'):
     ('pool: {v4: 8}\nper_user: {default: {v6e: 4}}\n', 'does not have'),
     ('pool: {v4: 8}\nper_user: {default: {v4: -4}}\n', 'is negative'),
     ('queued_resources: {default: -1}\n', 'is negative'),
+    ('reclaim_queued_resources: yes please\n', 'must be true or false'),
+    ('pool: {v4: 8}\ngcp: {v4: {api: gke, location: x}}\n',
+     '`gcp.v4.api` must be'),
     ('per_user_queued_resources: {bob: 4}\n',
      '`per_user_queued_resources.bob` must be'),
     ('per_user_queued_resources: {default: {default: -1}}\n', 'is negative'),
@@ -208,6 +211,40 @@ def test_report_usage_and_zones(quota_path, no_gcp, monkeypatch):
     ]
 
 
+def test_report_lists_zones_where_gcp_sets_a_queue_limit(
+        quota_path, monkeypatch):
+    quota_path.write_text('queued_resources: {default: 50}\n')
+    monkeypatch.setattr(tpu_quota, '_cluster_records', lambda: [])
+    monkeypatch.setattr(tpu_quota, '_job_records', lambda: [])
+    monkeypatch.setattr(tpu_quota, '_running_requests', lambda: [])
+    monkeypatch.setattr(tpu_quota, '_zone_queued_resources', lambda zone:
+                        (50, {}))
+
+    def row(metric, scope, service='tpu.googleapis.com'):
+        return {
+            'service': service,
+            'metric': metric,
+            'display_name': metric,
+            'scope': scope,
+            'limit': 50,
+            'default_limit': 50,
+        }
+
+    monkeypatch.setattr(
+        tpu_quota_report, 'gcp_tpu_quotas', lambda: {
+            'rows': [
+                row('queuedResources', 'us-central2-b'),
+                row('queuedResources', 'each zone'),
+                row('tpu-v4s-pod', 'europe-west4-a'),
+            ],
+            'errors': [],
+        })
+    report = tpu_quota_report.quota_report()
+    assert [r['zone'] for r in report['queued_resources']] == ['us-central2-b']
+    assert report['queued_resources'][0]['limit'] == 50
+    assert report['queued_resources'][0]['unowned'] == 50
+
+
 def test_report_isolates_failures(quota_path, no_gcp, monkeypatch):
     quota_path.write_text(_FILE)
     monkeypatch.setattr(tpu_quota, '_cluster_records', lambda: [])
@@ -284,6 +321,19 @@ def _metric(name, display, unit, buckets):
 
 def test_gcp_tpu_quotas_filters_and_isolates_errors(monkeypatch):
     metrics = {
+        'compute.googleapis.com': [
+            _metric('compute.googleapis.com/preemptible_tpu_podslice_v4',
+                    'Preemptible TPU v4 PodSlice chips', '1/{project}/{region}',
+                    [{
+                        'effectiveLimit': '1024'
+                    }]),
+            # `output` holds the letters `tpu` but is not about TPUs.
+            _metric('compute.googleapis.com/get_serial_port_output_requests',
+                    'Instance GetSerialPortOutput requests', '1/min/{project}',
+                    [{
+                        'effectiveLimit': '4500'
+                    }]),
+        ],
         'tpu.googleapis.com': [
             _metric('tpu.googleapis.com/tpu-v4s-pod-preemptible',
                     'Preemptible TPU-V4 pod cores', '1/{project}/{zone}', [
@@ -317,18 +367,25 @@ def test_gcp_tpu_quotas_filters_and_isolates_errors(monkeypatch):
     }
 
     def gcp_metrics(service):
-        if service not in metrics:
+        if service == 'compute.googleapis.com' and fail_compute:
             raise RuntimeError('permission denied')
         return metrics[service]
 
+    fail_compute = False
     monkeypatch.setattr(tpu_quota_report, '_gcp_metrics', gcp_metrics)
-    result = tpu_quota_report.gcp_tpu_quotas()
+    compute = tpu_quota_report.read_gcp_tpu_quotas()['rows']
+    assert [
+        r['metric'] for r in compute if r['service'] == 'compute.googleapis.com'
+    ] == ['preemptible_tpu_podslice_v4']
+    fail_compute = True
+    result = tpu_quota_report.read_gcp_tpu_quotas()
     assert result['rows'] == [
         {
             'service': 'tpu.googleapis.com',
             'metric': 'queuedResources',
             'display_name': 'Accepted QueuedResource requests',
             'scope': 'each zone',
+            'per': 'zone',
             'limit': 50,
             'default_limit': 50,
         },
@@ -337,7 +394,18 @@ def test_gcp_tpu_quotas_filters_and_isolates_errors(monkeypatch):
             'metric': 'tpu-v4s-pod-preemptible',
             'display_name': 'Preemptible TPU-V4 pod cores',
             'scope': 'us-central2-b',
+            'per': 'zone',
             'limit': 256,
+            'default_limit': None,
+        },
+        # A zero limit is kept: it forbids v5p through the TPU API there.
+        {
+            'service': 'tpu.googleapis.com',
+            'metric': 'tpu-v5p',
+            'display_name': 'TPU-V5P cores',
+            'scope': 'us-east5',
+            'per': 'region',
+            'limit': 0,
             'default_limit': None,
         },
     ]
@@ -369,3 +437,82 @@ def test_gcp_metrics_pages_through_service_usage(monkeypatch):
         }]
     metrics.list.assert_called_once_with(
         parent='projects/proj/services/tpu.googleapis.com', view='BASIC')
+
+
+def test_report_checks_against_gcp(quota_path, monkeypatch):
+    quota_path.write_text('''\
+unit: chips
+pool: {v4: 128, v4-spot: 512}
+reclaim_queued_resources: true
+gcp:
+  v4: {api: tpu, location: us-central2-b}
+''')
+    monkeypatch.setattr(tpu_quota, '_cluster_records', lambda: [])
+    monkeypatch.setattr(tpu_quota, '_job_records', lambda: [])
+    monkeypatch.setattr(tpu_quota, '_running_requests', lambda: [])
+    rows = [{
+        'service': 'tpu.googleapis.com',
+        'metric': metric,
+        'display_name': metric,
+        'scope': 'us-central2-b',
+        'per': 'zone',
+        'limit': 256,
+        'default_limit': None,
+    } for metric in ('tpu-v4s-pod', 'tpu-v4s-pod-preemptible')]
+    monkeypatch.setattr(tpu_quota_report, 'gcp_tpu_quotas', lambda: {
+        'rows': rows,
+        'errors': []
+    })
+    report = tpu_quota_report.quota_report()
+    assert report['error'] is None
+    assert report['gcp_map'] == {
+        'v4': {
+            'api': 'tpu',
+            'location': 'us-central2-b'
+        }
+    }
+    assert report['checks']['pool']['v4']['status'] == 'ok'
+    assert report['checks']['pool']['v4-spot']['status'] == 'over'
+    assert report['checks']['alerts'] == [
+        report['checks']['pool']['v4-spot']['message']
+    ]
+    assert [r['checked_for'] for r in report['gcp']['rows']] == [['v4'],
+                                                                 ['v4-spot']]
+
+
+def test_gcp_quotas_are_reused_until_they_expire(monkeypatch):
+    reads = []
+
+    def read():
+        reads.append(1)
+        return {'rows': [{'metric': 'm', 'checked_for': []}], 'errors': []}
+
+    clock = [1000.0]
+    monkeypatch.setattr(tpu_quota_report, '_gcp_cache', None)
+    monkeypatch.setattr(tpu_quota_report, 'read_gcp_tpu_quotas', read)
+    monkeypatch.setattr(tpu_quota_report.time, 'time', lambda: clock[0])
+    first = tpu_quota_report.gcp_tpu_quotas()
+    first['rows'][0]['checked_for'].append('v4')
+    clock[0] += tpu_quota_report.GCP_CACHE_SECONDS - 1
+    second = tpu_quota_report.gcp_tpu_quotas()
+    assert len(reads) == 1
+    assert second['fetched_at'] == 1000.0
+    # A caller's marks do not reach the next caller.
+    assert second['rows'][0]['checked_for'] == []
+    clock[0] += 1
+    tpu_quota_report.gcp_tpu_quotas()
+    assert len(reads) == 2
+
+
+def test_failed_gcp_read_is_not_reused(monkeypatch):
+    reads = []
+
+    def read():
+        reads.append(1)
+        return {'rows': [], 'errors': ['compute.googleapis.com: denied']}
+
+    monkeypatch.setattr(tpu_quota_report, '_gcp_cache', None)
+    monkeypatch.setattr(tpu_quota_report, 'read_gcp_tpu_quotas', read)
+    tpu_quota_report.gcp_tpu_quotas()
+    tpu_quota_report.gcp_tpu_quotas()
+    assert len(reads) == 2

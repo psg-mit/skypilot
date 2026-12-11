@@ -30,6 +30,7 @@ import {
   describeKey,
   formatQueuedUsers,
   usageFraction,
+  visibleGcpRows,
 } from '@/components/tpu-quota';
 
 const FILE = 'unit: chips\npool:\n  v4-spot: 128\n';
@@ -76,9 +77,43 @@ const report = (overrides = {}) => ({
         scope: 'us-central2-b',
         limit: 256,
         default_limit: null,
+        checked_for: ['v4-spot'],
+      },
+      {
+        service: 'tpu.googleapis.com',
+        metric: 'tpu-v3s',
+        display_name: 'TPU-V3 cores in use by TPU API',
+        scope: 'each zone',
+        limit: 160,
+        default_limit: 160,
+        checked_for: [],
       },
     ],
     errors: ['compute.googleapis.com: permission denied'],
+  },
+  checks: {
+    pool: {
+      'v4-spot': {
+        key: 'v4-spot',
+        skypilot_limit: 128,
+        api: 'tpu',
+        location: 'us-central2-b',
+        metrics: ['tpu-v4s-pod-preemptible'],
+        gcp_limit: 128,
+        status: 'ok',
+        message: '',
+      },
+    },
+    queued: {
+      'us-central2-b': {
+        zone: 'us-central2-b',
+        skypilot_limit: 50,
+        gcp_limit: 50,
+        status: 'ok',
+        message: '',
+      },
+    },
+    alerts: [],
   },
   ...overrides,
 });
@@ -107,6 +142,62 @@ test('formatQueuedUsers lists caps and requests no cluster owns', () => {
     )
   ).toBe('a: 2/25, b: 1, no live cluster: 3');
   expect(formatQueuedUsers({}, 0)).toBe('-');
+});
+
+test('visibleGcpRows keeps the checked rows unless all are asked for', () => {
+  const rows = [
+    { metric: 'a', checked_for: ['v4'] },
+    { metric: 'b', checked_for: [] },
+  ];
+  expect(visibleGcpRows(rows, false).map((r) => r.metric)).toEqual(['a']);
+  expect(visibleGcpRows(rows, true).map((r) => r.metric)).toEqual(['a', 'b']);
+  // With nothing checked, every row shows.
+  expect(visibleGcpRows([rows[1]], false)).toEqual([rows[1]]);
+});
+
+test('lists the GCP limit each SkyPilot limit is checked against', async () => {
+  getTpuQuota.mockResolvedValue(report());
+  isAdminUser.mockResolvedValue(false);
+  render(<TpuQuota />);
+  await waitFor(() =>
+    expect(screen.getByText('TPU API, us-central2-b')).toBeTruthy()
+  );
+  expect(screen.getAllByText('fits').length).toBe(2);
+  expect(screen.queryByRole('alert')).toBeNull();
+  // Only the checked GCP row shows until all are asked for.
+  expect(screen.queryByText('TPU-V3 cores in use by TPU API')).toBeNull();
+  fireEvent.click(screen.getByText('Show all'));
+  expect(screen.getByText('TPU-V3 cores in use by TPU API')).toBeTruthy();
+});
+
+test('alerts when the SkyPilot quota exceeds the GCP quota', async () => {
+  const message =
+    '`pool.v4-spot` is 512 chips, more than GCP grants through the tpu API in us-central2-b (128 chips).';
+  const base = report();
+  getTpuQuota.mockResolvedValue(
+    report({
+      checks: {
+        ...base.checks,
+        pool: {
+          'v4-spot': {
+            ...base.checks.pool['v4-spot'],
+            skypilot_limit: 512,
+            status: 'over',
+            message,
+          },
+        },
+        alerts: [message],
+      },
+    })
+  );
+  isAdminUser.mockResolvedValue(false);
+  render(<TpuQuota />);
+  const alert = await screen.findByRole('alert');
+  expect(alert.textContent).toContain(
+    'The SkyPilot quota is not satisfiable by the GCP quota'
+  );
+  expect(alert.textContent).toContain(message);
+  expect(screen.getByText('exceeded')).toBeTruthy();
 });
 
 test('shows the quota, zones and GCP limits read-only for a non-admin', async () => {

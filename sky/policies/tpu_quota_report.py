@@ -5,26 +5,43 @@ that the policy counts against it, the queued-resource requests of each named
 zone, and the GCP quota limits for TPUs from the Service Usage API.
 ``update_quota_file`` validates an edited file and replaces the old one.
 """
+import copy
 import hashlib
 import os
+import re
 import tempfile
-from typing import Any, Dict, List, Optional, Set
+import time
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import filelock
 
 from sky import sky_logging
 from sky.policies import tpu_quota
+from sky.policies import tpu_quota_check
 from sky.utils import common_utils
 from sky.utils import yaml_utils
 
 logger = sky_logging.init_logger(__name__)
 
-QUOTA_FILE_KEYS = ('unit', 'pool', 'per_user', 'queued_resources',
-                   'per_user_queued_resources')
+# A Compute Engine metric about TPUs names them as a word of its own:
+# `tpu_podslice_v4`, `preemptible_tpu7`, `tpus_per_tpu_family`, but not
+# `get_serial_port_output_requests`.
+_COMPUTE_TPU_METRIC_RE = re.compile(r'(^|_)tpus?(_|\d|$)')
+# `gcp` is read by the dashboard only (`tpu_quota_check`); the policy
+# ignores it.
+_MAPPING_KEYS = ('pool', 'per_user', 'queued_resources',
+                 'per_user_queued_resources', 'gcp')
+_BOOL_KEYS = ('reclaim_queued_resources',)
+QUOTA_FILE_KEYS = ('unit',) + _MAPPING_KEYS + _BOOL_KEYS
 # The services whose quotas govern TPUs: the TPU API (TPU VMs and queued
 # resources) and Compute Engine (TPU slices of the Compute Engine API).
 GCP_QUOTA_SERVICES = ('tpu.googleapis.com', 'compute.googleapis.com')
 _LOCK_TIMEOUT_SECONDS = 10
+# GCP quota limits change only when someone files a quota request, while
+# reading them takes seconds (Compute Engine lists hundreds of metrics), so a
+# worker process reuses what it read for this long.
+GCP_CACHE_SECONDS = 600
+_gcp_cache: Optional[Dict[str, Any]] = None
 
 
 def _sha256(content: Optional[str]) -> Optional[str]:
@@ -46,6 +63,16 @@ def parse_quota(content: str) -> tpu_quota.Quota:
     Raises:
         ValueError: the text is not a valid quota file.
     """
+    return parse_quota_file(content)[0]
+
+
+def parse_quota_file(
+        content: str) -> Tuple[tpu_quota.Quota, tpu_quota_check.GcpMap]:
+    """Parses and validates a quota file, with its ``gcp`` section.
+
+    Raises:
+        ValueError: the text is not a valid quota file.
+    """
     try:
         config = yaml_utils.safe_load(content)
     except Exception as e:  # pylint: disable=broad-except
@@ -58,10 +85,14 @@ def parse_quota(content: str) -> tpu_quota.Quota:
     if unknown:
         raise ValueError(f'Unknown keys in the quota file: {unknown}. '
                          f'Expected only {list(QUOTA_FILE_KEYS)}.')
-    for section in QUOTA_FILE_KEYS[1:]:
+    for section in _MAPPING_KEYS:
         value = config.get(section)
         if value is not None and not isinstance(value, dict):
             raise ValueError(f'`{section}` must be a mapping.')
+    for key in _BOOL_KEYS:
+        value = config.get(key)
+        if value is not None and not isinstance(value, bool):
+            raise ValueError(f'`{key}` must be true or false.')
     for section in ('per_user', 'per_user_queued_resources'):
         for user, limits in (config.get(section) or {}).items():
             if limits is not None and not isinstance(limits, dict):
@@ -90,7 +121,8 @@ def parse_quota(content: str) -> tpu_quota.Quota:
             if value < 0:
                 raise ValueError(f'`per_user_queued_resources.{user}.{zone}` '
                                  f'is negative: {value}.')
-    return quota
+    gcp_map = tpu_quota_check.parse_gcp_map(config.get('gcp'), quota.pool)
+    return quota, gcp_map
 
 
 def _pool_rows(quota: tpu_quota.Quota) -> Dict[str, Any]:
@@ -119,13 +151,15 @@ def _pool_rows(quota: tpu_quota.Quota) -> Dict[str, Any]:
     return {'rows': rows, 'by_user': by_user}
 
 
-def _queued_zones(quota: tpu_quota.Quota) -> List[str]:
-    """The zones the report lists: every zone the quota file names, and the
-    zone of every live cluster that requested a queued resource."""
+def _queued_zones(quota: tpu_quota.Quota, gcp_zones: Set[str]) -> List[str]:
+    """The zones the report lists: every zone the quota file names, every
+    zone where GCP sets a queued-resource limit of its own (``gcp_zones``),
+    and the zone of every live cluster that requested a queued resource."""
     zones: Set[str] = {
         zone for zone in quota.queued_resources
         if zone != tpu_quota.DEFAULT_ZONE_KEY
     }
+    zones.update(gcp_zones)
     for limits in quota.per_user_queued_resources.values():
         zones.update(
             zone for zone in limits if zone != tpu_quota.DEFAULT_ZONE_KEY)
@@ -149,14 +183,15 @@ def _default_queued_user_limit(quota: tpu_quota.Quota,
     return None
 
 
-def _queued_rows(quota: tpu_quota.Quota) -> List[Dict[str, Any]]:
+def _queued_rows(quota: tpu_quota.Quota,
+                 gcp_zones: Set[str]) -> List[Dict[str, Any]]:
     """Each zone's requests against its cap, and each user's against theirs.
 
     ``unowned`` is the requests that count in the zone's total but against no
     user: those no live cluster owns.
     """
     rows = []
-    for zone in _queued_zones(quota):
+    for zone in _queued_zones(quota, gcp_zones):
         row: Dict[str, Any] = {
             'zone': zone,
             'limit': quota.queued_limit(zone),
@@ -184,6 +219,14 @@ def _queued_rows(quota: tpu_quota.Quota) -> List[Dict[str, Any]]:
     return rows
 
 
+def _per(unit: str) -> str:
+    """What a quota bucket is counted per: 'zone', 'region' or 'project'."""
+    for dimension in ('zone', 'region'):
+        if '{' + dimension + '}' in unit:
+            return dimension
+    return 'project'
+
+
 def _scope(unit: str, dimensions: Dict[str, str]) -> str:
     """Where a quota bucket applies, e.g. 'us-central2-b' or 'each zone'."""
     if dimensions:
@@ -199,7 +242,7 @@ def _is_tpu_metric(service: str, metric: Dict[str, Any]) -> bool:
     if service == 'tpu.googleapis.com':
         # The per-minute API request rates are not capacity.
         return '/qps/' not in name
-    return 'tpu' in name
+    return _COMPUTE_TPU_METRIC_RE.search(name.split('/')[-1]) is not None
 
 
 def _gcp_metrics(service: str) -> List[Dict[str, Any]]:
@@ -221,10 +264,41 @@ def _gcp_metrics(service: str) -> List[Dict[str, Any]]:
     return result
 
 
+def _gcp_queued_zones(rows: List[Dict[str, Any]]) -> Set[str]:
+    """The zones where the TPU API sets a queued-resource limit of its own."""
+    return {
+        row['scope']
+        for row in rows
+        if row['service'] == 'tpu.googleapis.com' and
+        row['metric'] == 'queuedResources' and row['scope'] != 'project' and
+        not row['scope'].startswith('each ')
+    }
+
+
 def gcp_tpu_quotas() -> Dict[str, Any]:
+    """``read_gcp_tpu_quotas``, reused for ``GCP_CACHE_SECONDS``.
+
+    A read that failed for any service is not reused, so the next request
+    tries again.
+    """
+    global _gcp_cache  # pylint: disable=global-statement
+    now = time.time()
+    if (_gcp_cache is None or
+            now - _gcp_cache['fetched_at'] >= GCP_CACHE_SECONDS):
+        result = read_gcp_tpu_quotas()
+        result['fetched_at'] = now
+        if result['errors']:
+            _gcp_cache = None
+            return result
+        _gcp_cache = result
+    # Callers mark rows (`checked_for`), so each gets its own copy.
+    return copy.deepcopy(_gcp_cache)
+
+
+def read_gcp_tpu_quotas() -> Dict[str, Any]:
     """The GCP quota limits for TPUs, one row per bucket that sets a limit.
 
-    Buckets with no limit (-1) or a zero limit are left out. A service that
+    Buckets with no limit (-1) are left out. A service that
     cannot be read is reported in ``errors`` and leaves the others intact.
     """
     rows: List[Dict[str, Any]] = []
@@ -242,7 +316,9 @@ def gcp_tpu_quotas() -> Dict[str, Any]:
                 unit = limit.get('unit', '')
                 for bucket in limit.get('quotaBuckets', []):
                     value = bucket.get('effectiveLimit')
-                    if value is None or int(value) <= 0:
+                    # -1 is unlimited; 0 is kept, since it forbids the
+                    # resource where it applies.
+                    if value is None or int(value) < 0:
                         continue
                     dimensions = bucket.get('dimensions') or {}
                     rows.append({
@@ -250,6 +326,7 @@ def gcp_tpu_quotas() -> Dict[str, Any]:
                         'metric': metric.get('metric', '').split('/')[-1],
                         'display_name': metric.get('displayName'),
                         'scope': _scope(unit, dimensions),
+                        'per': _per(unit),
                         'limit': int(value),
                         'default_limit': (int(bucket['defaultLimit']) if
                                           'defaultLimit' in bucket else None),
@@ -280,13 +357,19 @@ def quota_report() -> Dict[str, Any]:
         'usage_error': None,
         'queued_resources': [],
         'gcp': gcp_tpu_quotas(),
+        'gcp_map': {},
+        'checks': {
+            'pool': {},
+            'queued': {},
+            'alerts': []
+        },
     }
     if content is None:
         report['error'] = (f'{path} does not exist; the policy admits every '
                            'launch.')
         return report
     try:
-        quota = parse_quota(content)
+        quota, gcp_map = parse_quota_file(content)
     except ValueError as e:
         report['error'] = (f'{e} The policy admits every launch until the file '
                            'is valid.')
@@ -307,7 +390,12 @@ def quota_report() -> Dict[str, Any]:
             'default_share': quota.per_user.get('default', {}).get(key),
             'users': {},
         } for key, value in sorted(quota.pool.items())]
-    report['queued_resources'] = _queued_rows(quota)
+    report['queued_resources'] = _queued_rows(
+        quota, _gcp_queued_zones(report['gcp']['rows']))
+    report['gcp_map'] = gcp_map
+    report['checks'] = tpu_quota_check.check(
+        quota, gcp_map, report['gcp'],
+        [row['zone'] for row in report['queued_resources']])
     return report
 
 
