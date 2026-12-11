@@ -1410,3 +1410,21 @@ def test_share_alone_gates_zone_without_zone_cap(quota_file, usage):
     with pytest.raises(exceptions.ExecutionPausedError,
                        match='bob at 1/1, zone at 40/-'):
         _apply(_queued_request('bob', _queued_task(zone='us-central2-b')))
+
+
+def test_unavailable_zone_is_not_gated(quota_file, usage):
+    quota_file(_QUEUED_LIMITS)
+    error = RuntimeError('Location us-central1-b is not found or access is '
+                         'unauthorized.')
+    error.resp = SimpleNamespace(status=403)
+    usage['queued']['us-central2-b'] = error
+    _apply(
+        _queued_request('bob',
+                        _queued_task(zone='us-central2-b'),
+                        cluster_name='w1'))
+    assert 'queued' not in usage['admitted'][-1]
+    # Any other listing failure still parks.
+    error.resp = SimpleNamespace(status=500)
+    with pytest.raises(exceptions.ExecutionPausedError,
+                       match='Failed to list the queued resources'):
+        _apply(_queued_request('bob', _queued_task(zone='us-central2-b')))

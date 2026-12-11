@@ -659,6 +659,16 @@ def _zone_queued_resources(zone: str) -> Tuple[int, Dict[str, List[str]]]:
     return count, owners
 
 
+# The TPU API answers 403 ("Location ... is not found or access is
+# unauthorized") or 404 for a zone the project cannot use. A launch there
+# fails at GCP whatever the quota says, so the zone is not gated.
+_ZONE_UNAVAILABLE_STATUSES = (403, 404)
+
+
+class ZoneUnavailableError(Exception):
+    """The TPU API refuses to list a zone's queued resources."""
+
+
 def queued_snapshot(
         zone: str
 ) -> Tuple[int, Dict[str, int], List[tpu_quota_reclaim.Holding]]:
@@ -674,6 +684,11 @@ def queued_snapshot(
     try:
         count, owners = _zone_queued_resources(zone)
     except Exception as e:  # pylint: disable=broad-except
+        status = getattr(getattr(e, 'resp', None), 'status', None)
+        if status in _ZONE_UNAVAILABLE_STATUSES:
+            raise ZoneUnavailableError(
+                f'The TPU API refuses to list queued resources in {zone} '
+                f'(HTTP {status}): {common_utils.format_exception(e)}') from e
         raise paused_error(f'Failed to list the queued resources in {zone} '
                            'for the TPU quota: '
                            f'{common_utils.format_exception(e)}') from e
@@ -872,7 +887,13 @@ class TPUQuotaPolicy(admin_policy.AdminPolicy):
         for zone in zones:
             limit = quota.queued_limit(zone)
             share = quota.queued_user_limit(user, zone)
-            used, by_user, holdings = queued_snapshot(zone)
+            try:
+                used, by_user, holdings = queued_snapshot(zone)
+            except ZoneUnavailableError as e:
+                # Not gated: the launch fails at GCP with its own error
+                # rather than waiting on a zone it cannot use.
+                logger.warning(f'Not gating queued resources in {zone}: {e}')
+                return None
             mine = by_user.get(user, 0)
             over_share = share is not None and mine + count > share
             family = f'queued:{zone}'
