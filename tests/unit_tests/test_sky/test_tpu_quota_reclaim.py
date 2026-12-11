@@ -137,12 +137,14 @@ def test_terminate_pool_worker_posts_to_controller(monkeypatch):
         reclaim_lib._terminate_pool_worker('pool', 4)  # pylint: disable=protected-access
 
 
-def test_terminate_cluster_runs_in_background(monkeypatch):
+def test_terminate_cluster_submits_down_in_background(monkeypatch):
     # pylint: disable=import-outside-toplevel
-    from sky.jobs import utils as managed_job_utils
-    done = []
-    monkeypatch.setattr(managed_job_utils, 'terminate_cluster',
-                        lambda cluster: done.append(cluster))
+    from sky.client import sdk
+    calls = []
+    monkeypatch.setattr(sdk, 'down', lambda cluster: calls.append(
+        ('down', cluster)) or 'r1')
+    monkeypatch.setattr(sdk, 'stream_and_get', lambda request_id: calls.append(
+        ('wait', request_id)))
     started = []
 
     class FakeThread:
@@ -158,7 +160,14 @@ def test_terminate_cluster_runs_in_background(monkeypatch):
     monkeypatch.setattr(reclaim_lib.threading, 'Thread', FakeThread)
     reclaim_lib._terminate_cluster('job-12')  # pylint: disable=protected-access
     assert started == ['tpu-reclaim-job-12']
-    assert done == ['job-12']
+    assert calls == [('down', 'job-12'), ('wait', 'r1')]
+
+    # A failed teardown is logged, not raised into the policy.
+    def down(cluster):
+        raise RuntimeError('server unreachable')
+
+    monkeypatch.setattr(sdk, 'down', down)
+    reclaim_lib._terminate_cluster('job-13')  # pylint: disable=protected-access
 
 
 def test_reclaim_records_and_dedupes(reclaims_file, monkeypatch):

@@ -5,18 +5,21 @@ the users within theirs. When a user within their share finds the zone full,
 ``reclaim`` tears down enough of the borrowers' clusters to make room: their
 waiting requests first, then their running ones, most-over-share user first.
 
-A cluster goes down through the path SkyPilot already uses for it, so the
-GCP request is deleted by native teardown and its durable wait journal is
-retired rather than left blocked:
+A cluster goes down through a ``sky.down`` request of its own, the path
+SkyPilot already uses for it. The GCP provisioner tears a queued-resource
+cluster down only from inside a request for that very cluster (its durable
+wait journal checks the cluster's hash against the request's), so a teardown
+run inside the waiting user's launch request would be refused:
 
 - a pool worker through its pool's controller (``/controller/terminate_replica``),
   which then launches a replacement whose launch the policy parks behind the
   users within their share;
-- a managed job's cluster through ``sky.jobs.utils.terminate_cluster``; the
-  jobs controller treats the lost cluster as a preemption and relaunches it,
-  and the policy parks that launch the same way;
+- a managed job's cluster through ``sky.client.sdk.down``, as the pool
+  controller tears its workers down; the jobs controller treats the lost
+  cluster as a preemption and relaunches it, and the policy parks that
+  launch the same way;
 - any other cluster, such as one from ``sky launch``, through the same
-  teardown. Nothing relaunches it: its owner launches it again, and the
+  ``sky.down``. Nothing relaunches it: its owner launches it again, and the
   policy parks that launch like any other.
 
 A reclaim is recorded in ``RECLAIMS_FILE`` until its cluster's requests leave
@@ -222,18 +225,23 @@ def _terminate_pool_worker(pool: str, replica_id: int) -> None:
 
 
 def _terminate_cluster(cluster: str) -> None:
+    """Submits a ``sky.down`` request for the cluster and waits on it in a
+    background thread, so the waiting request neither holds the admission
+    lock nor its executor slot while the teardown runs."""
     # pylint: disable=import-outside-toplevel
-    from sky.jobs import utils as managed_job_utils
+    from sky.client import sdk
 
     def run() -> None:
         try:
-            managed_job_utils.terminate_cluster(cluster)
+            request_id = sdk.down(cluster)
+            sdk.stream_and_get(request_id)
+            logger.info(f'Reclaimed cluster {cluster} is down.')
+        except ValueError:
+            logger.info(f'Reclaimed cluster {cluster} was already down.')
         except Exception as e:  # pylint: disable=broad-except
             logger.warning(f'Failed to tear down cluster {cluster} for a TPU '
                            f'reclaim: {common_utils.format_exception(e)}')
 
-    # Teardown takes minutes; the waiting request must not hold the admission
-    # lock or its executor slot for it.
     threading.Thread(target=run, name=f'tpu-reclaim-{cluster}',
                      daemon=False).start()
 
