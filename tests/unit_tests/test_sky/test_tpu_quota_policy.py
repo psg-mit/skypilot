@@ -1113,6 +1113,10 @@ def test_queued_usage_counts_unlisted_reservations(usage):
                         name='unlisted',
                         status=status_lib.ClusterStatus.INIT)
     unlisted['handle'].cluster_name_on_cloud = 'unlisted-abcd'
+    unlisted['handle'].launched_resources.zone = 'us-central2-b'
+    unlisted['handle'].launched_resources.accelerator_args = {
+        'gcp_queued_resource': True
+    }
     usage['clusters'] = [listed, unlisted]
     usage['queued']['us-central2-b'] = (4, {
         'listed-abcd': ['ACTIVE'],
@@ -1133,7 +1137,8 @@ def test_queued_usage_counts_unlisted_reservations(usage):
     usage['running'] = [
         # Its queued resource is listed: GCP's count includes it.
         running('r1', 'listed'),
-        # Its cluster exists but has no queued resource listed yet.
+        # Its cluster exists but has no queued resource listed yet: the
+        # cluster counts it, not the reservation.
         running('r2', 'unlisted'),
         # Its cluster is not visible yet.
         running('r3', 'not-yet'),
@@ -1463,3 +1468,37 @@ def test_job_cluster_launch_is_gated_on_queued_resources_only(
     usage['queued']['us-central2-b'] = (10, {'w1-abcd': _waiting(10)})
     with pytest.raises(exceptions.ExecutionPausedError, match='v4-spot'):
         _apply(request)
+
+
+def test_launching_cluster_counts_before_gcp_lists_it(usage):
+    """A launch waiting for TPU capacity is not RUNNING and carries no
+    reservation, and GCP lists its request a while after creating it: its
+    cluster counts it meanwhile."""
+    waiting = _owned('c1', 'carol', 'c1-abcd')
+    waiting['status'] = status_lib.ClusterStatus.INIT
+    waiting['num_nodes'] = 2
+    waiting['handle'].launched_resources.zone = 'us-central2-b'
+    waiting['handle'].launched_resources.accelerator_args = {
+        'gcp_queued_resource': True
+    }
+    elsewhere = _owned('c2', 'carol', 'c2-abcd')
+    elsewhere['handle'].launched_resources.zone = 'europe-west4-a'
+    elsewhere['handle'].launched_resources.accelerator_args = {
+        'gcp_queued_resource': True
+    }
+    not_queued = _owned('c3', 'carol', 'c3-abcd')
+    not_queued['handle'].launched_resources.zone = 'us-central2-b'
+    not_queued['handle'].launched_resources.accelerator_args = {}
+    usage['clusters'] = [waiting, elsewhere, not_queued]
+    usage['queued']['us-central2-b'] = (5, {'other': _waiting(5)})
+    used, by_user, holdings = tpu_quota.queued_snapshot('us-central2-b')
+    assert used == 7
+    assert by_user == {'carol': 2}
+    assert [(h.cluster, h.states, h.active) for h in holdings
+           ] == [('c1', ['PENDING', 'PENDING'], False)]
+    # Once GCP lists it, it counts once.
+    usage['queued']['us-central2-b'] = (7, {
+        'other': _waiting(5),
+        'c1-abcd': _waiting(2)
+    })
+    assert tpu_quota.queued_snapshot('us-central2-b')[:2] == (7, {'carol': 2})

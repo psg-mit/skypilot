@@ -682,17 +682,35 @@ class ZoneUnavailableError(Exception):
     """The TPU API refuses to list a zone's queued resources."""
 
 
+PENDING_STATE = 'PENDING'
+
+
+def _launching_in(record: Dict[str, Any], zone: str) -> bool:
+    """Whether a live cluster requests queued resources in the zone."""
+    if record.get('status') not in (status_lib.ClusterStatus.UP,
+                                    status_lib.ClusterStatus.INIT):
+        return False
+    launched = getattr(record.get('handle'), 'launched_resources', None)
+    args = getattr(launched, 'accelerator_args', None)
+    return (getattr(launched, 'zone', None) == zone and
+            isinstance(args, dict) and bool(args.get('gcp_queued_resource')))
+
+
 def queued_snapshot(
         zone: str
 ) -> Tuple[int, Dict[str, int], List[tpu_quota_reclaim.Holding]]:
     """The queued-resource requests in a zone: in total, per user, and per
     live cluster that owns some.
 
-    GCP's list of the zone's requests, plus the requests of admitted launches
-    whose cluster has none listed yet. A listed request counts against the
-    user of the live cluster that owns it; one that no live cluster owns
-    counts in the total only. A failure to list parks the request, since
-    admitting it blind could exceed the zone's limit.
+    GCP's list of the zone's requests, plus those GCP does not list yet: a
+    live cluster's in the zone (one per node), and an admitted launch's whose
+    cluster is not visible yet. GCP lists a request a while after creating
+    it, and a launch waiting for TPU capacity is no longer RUNNING, so it
+    carries no reservation; its cluster is what still counts it. A listed
+    request counts against the user of the live cluster that owns it; one
+    that no live cluster owns counts in the total only. A failure to list
+    parks the request, since admitting it blind could exceed the zone's
+    limit.
     """
     try:
         count, owners = _zone_queued_resources(zone)
@@ -705,32 +723,33 @@ def queued_snapshot(
         raise paused_error(f'Failed to list the queued resources in {zone} '
                            'for the TPU quota: '
                            f'{common_utils.format_exception(e)}') from e
-    names_on_cloud: Dict[str, str] = {}
-    users_on_cloud: Dict[str, str] = {}
+    by_user: Dict[str, int] = {}
+    holdings: List[tpu_quota_reclaim.Holding] = []
+    visible: Set[str] = set()
     for record in _cluster_records():
+        cluster = str(record.get('name'))
+        visible.add(cluster)
         name_on_cloud = getattr(record.get('handle'), 'cluster_name_on_cloud',
                                 None)
         if not isinstance(name_on_cloud, str):
             continue
-        names_on_cloud[str(record.get('name'))] = name_on_cloud
-        users_on_cloud[name_on_cloud] = str(record.get('user_name') or '')
-    clusters_on_cloud = {v: k for k, v in names_on_cloud.items()}
-    by_user: Dict[str, int] = {}
-    holdings: List[tpu_quota_reclaim.Holding] = []
-    for name_on_cloud, states in owners.items():
-        user = users_on_cloud.get(name_on_cloud)
-        if user is not None:
-            by_user[user] = by_user.get(user, 0) + len(states)
-            holdings.append(
-                tpu_quota_reclaim.Holding(user,
-                                          clusters_on_cloud[name_on_cloud],
-                                          name_on_cloud, states))
+        user = str(record.get('user_name') or '')
+        if name_on_cloud in owners:
+            states = owners[name_on_cloud]
+        elif _launching_in(record, zone):
+            states = [PENDING_STATE] * int(record.get('num_nodes') or 1)
+            count += len(states)
+        else:
+            continue
+        by_user[user] = by_user.get(user, 0) + len(states)
+        holdings.append(
+            tpu_quota_reclaim.Holding(user, cluster, name_on_cloud, states))
     for reservation in admitted_reservations():
         queued = reservation.get('queued')
         if not queued or queued.get('zone') != zone:
             continue
-        name_on_cloud = names_on_cloud.get(str(reservation.get('cluster')))
-        if name_on_cloud is not None and name_on_cloud in owners:
+        if str(reservation.get('cluster')) in visible:
+            # The cluster's requests are counted above, listed or not.
             continue
         amount = int(queued.get('count', 0))
         user = str(reservation.get('user') or '')
