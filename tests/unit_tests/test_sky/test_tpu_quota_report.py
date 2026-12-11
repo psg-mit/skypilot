@@ -2,6 +2,7 @@
 # pylint: disable=redefined-outer-name
 import hashlib
 import os
+from types import SimpleNamespace
 from unittest import mock
 
 import pytest
@@ -533,3 +534,17 @@ def test_failed_gcp_read_is_not_reused(monkeypatch):
     tpu_quota_report.gcp_tpu_quotas()
     tpu_quota_report.gcp_tpu_quotas()
     assert len(reads) == 2
+
+
+def test_gcp_error_keeps_status_and_message():
+    error = RuntimeError('long details')
+    error.resp = SimpleNamespace(status=403)
+    error.reason = ('Permission denied to get quota on service '
+                    '[tpu.googleapis.com]\nHelp Token: abc')
+    assert tpu_quota_report._gcp_error(error) == (  # pylint: disable=protected-access
+        'HTTP 403: Permission denied to get quota on service '
+        '[tpu.googleapis.com] (the API server\'s identity needs '
+        'serviceusage.quotas.get)')
+    # An error without an HTTP status is shown as before.
+    assert tpu_quota_report._gcp_error(  # pylint: disable=protected-access
+        RuntimeError('boom')) == 'RuntimeError: boom'

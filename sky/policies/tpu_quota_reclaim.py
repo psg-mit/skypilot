@@ -5,18 +5,22 @@ the users within theirs. When a user within their share finds the zone full,
 ``reclaim`` tears down enough of the borrowers' clusters to make room: their
 waiting requests first, then their running ones, most-over-share user first.
 
-A cluster goes down through the path SkyPilot already uses for it, so the
-GCP request is deleted by native teardown and its durable wait journal is
-retired rather than left blocked:
+A cluster goes down through a ``sky.down`` request of its own, the path
+SkyPilot already uses for it. The GCP provisioner tears a queued-resource
+cluster down only from inside a request for that very cluster (its durable
+wait journal checks the cluster's hash against the request's), so a teardown
+run inside the waiting user's launch request would be refused:
 
 - a pool worker through its pool's controller (``/controller/terminate_replica``),
   which then launches a replacement whose launch the policy parks behind the
   users within their share;
-- a managed job's cluster through ``sky.jobs.utils.terminate_cluster``; the
-  jobs controller treats the lost cluster as a preemption and relaunches it,
-  and the policy parks that launch the same way.
-
-A plain ``sky launch`` cluster is never reclaimed.
+- a managed job's cluster through ``sky.client.sdk.down``, as the pool
+  controller tears its workers down; the jobs controller treats the lost
+  cluster as a preemption and relaunches it, and the policy parks that
+  launch the same way;
+- any other cluster, such as one from ``sky launch``, through the same
+  ``sky.down``. Nothing relaunches it: its owner launches it again, and the
+  policy parks that launch like any other.
 
 A reclaim is recorded in ``RECLAIMS_FILE`` until its cluster's requests leave
 the zone, or ``RECLAIM_TIMEOUT_SECONDS`` pass, so the waiter's retries do not
@@ -43,6 +47,7 @@ ACTIVE_STATES = ('ACTIVE',)
 
 KIND_POOL_WORKER = 'pool-worker'
 KIND_JOB_CLUSTER = 'job-cluster'
+KIND_CLUSTER = 'cluster'
 
 
 @dataclasses.dataclass
@@ -126,7 +131,7 @@ def choose_victims(
     Only a user over their share gives up requests, and never below their
     share. The most-over-share user gives first; within a user, a waiting
     request goes before a running one. A holding that ``classify`` cannot
-    reclaim (a plain cluster) is skipped.
+    reclaim is skipped.
     """
     excess = {}
     for user, count in by_user.items():
@@ -171,7 +176,8 @@ def _pool_workers() -> Dict[str, Tuple[str, int]]:
 def classifier(
         job_records: List[Dict[str,
                                Any]]) -> Callable[[Holding], Optional[Victim]]:
-    """Classifies a holding as a reclaimable pool worker or job cluster."""
+    """Classifies a holding as a pool worker, a managed job's cluster or
+    any other cluster; every holding is reclaimable."""
     job_clusters = {
         str(record.get('current_cluster_name'))
         for record in job_records
@@ -193,7 +199,7 @@ def classifier(
             return Victim(holding, KIND_POOL_WORKER, pool, replica_id)
         if holding.cluster in job_clusters:
             return Victim(holding, KIND_JOB_CLUSTER)
-        return None
+        return Victim(holding, KIND_CLUSTER)
 
     return classify
 
@@ -218,19 +224,24 @@ def _terminate_pool_worker(pool: str, replica_id: int) -> None:
                            f'terminate worker {replica_id}: {response.text}')
 
 
-def _terminate_job_cluster(cluster: str) -> None:
+def _terminate_cluster(cluster: str) -> None:
+    """Submits a ``sky.down`` request for the cluster and waits on it in a
+    background thread, so the waiting request neither holds the admission
+    lock nor its executor slot while the teardown runs."""
     # pylint: disable=import-outside-toplevel
-    from sky.jobs import utils as managed_job_utils
+    from sky.client import sdk
 
     def run() -> None:
         try:
-            managed_job_utils.terminate_cluster(cluster)
+            request_id = sdk.down(cluster)
+            sdk.stream_and_get(request_id)
+            logger.info(f'Reclaimed cluster {cluster} is down.')
+        except ValueError:
+            logger.info(f'Reclaimed cluster {cluster} was already down.')
         except Exception as e:  # pylint: disable=broad-except
-            logger.warning(f'Failed to tear down job cluster {cluster} for a '
-                           f'TPU reclaim: {common_utils.format_exception(e)}')
+            logger.warning(f'Failed to tear down cluster {cluster} for a TPU '
+                           f'reclaim: {common_utils.format_exception(e)}')
 
-    # Teardown takes minutes; the waiting request must not hold the admission
-    # lock or its executor slot for it.
     threading.Thread(target=run, name=f'tpu-reclaim-{cluster}',
                      daemon=False).start()
 
@@ -241,7 +252,7 @@ def terminate(victim: Victim) -> None:
         assert victim.pool is not None and victim.replica_id is not None
         _terminate_pool_worker(victim.pool, victim.replica_id)
     else:
-        _terminate_job_cluster(victim.holding.cluster)
+        _terminate_cluster(victim.holding.cluster)
 
 
 def reclaim(zone: str, needed: int, holdings: List[Holding],

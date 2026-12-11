@@ -208,7 +208,17 @@ class AdminPolicy(PolicyInterface):
     under the key 'admin_policy', e.g.
 
         admin_policy: my_package.SkyPilotPolicyV1
+
+    A launch that the jobs or serve controller sends to the API server (a
+    job's cluster, a pool worker or a service replica) carries the
+    controller's config, which has no 'admin_policy', so the policy does not
+    see it. A policy that sets ``applies_to_controller_launches`` to True is
+    applied to those launches too, from the API server's own config.
     """
+
+    # Whether the API server applies this policy to the launches that the
+    # jobs and serve controllers send it (see the class docstring).
+    applies_to_controller_launches: bool = False
 
     @classmethod
     @abc.abstractmethod
