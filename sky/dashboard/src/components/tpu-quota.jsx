@@ -89,8 +89,58 @@ SectionCard.propTypes = {
   children: PropTypes.node,
 };
 
+const API_NAMES = { tpu: 'TPU API', compute: 'Compute Engine' };
+
+// The GCP limit a SkyPilot limit was checked against, and whether it fits.
+function GcpLimitCell({ check, unit }) {
+  if (!check) return <span className="text-sm text-gray-400">-</span>;
+  if (check.status === 'unmapped') {
+    return (
+      <span className="text-sm text-gray-500" title={check.message}>
+        not mapped
+      </span>
+    );
+  }
+  const where = check.api
+    ? `${API_NAMES[check.api] || check.api}, ${check.location}`
+    : '';
+  if (check.status === 'unknown') {
+    return (
+      <div className="text-sm text-yellow-700" title={check.message}>
+        unknown
+        {where && <div className="text-xs text-gray-500">{where}</div>}
+      </div>
+    );
+  }
+  const over = check.status === 'over';
+  return (
+    <div title={check.message || undefined}>
+      <span className={over ? 'text-red-700 font-medium' : 'text-gray-800'}>
+        {check.gcp_limit}
+        {unit ? ` ${unit}` : ''}
+      </span>
+      <span
+        className={`ml-2 rounded px-1.5 py-0.5 text-xs ${
+          over ? 'bg-red-100 text-red-700' : 'bg-green-100 text-green-700'
+        }`}
+      >
+        {over ? 'exceeded' : 'fits'}
+      </span>
+      {where && <div className="text-xs text-gray-500">{where}</div>}
+      {check.metrics && check.metrics.length > 0 && (
+        <div className="text-xs text-gray-400 font-mono">
+          {check.metrics.join(' + ')}
+        </div>
+      )}
+    </div>
+  );
+}
+
+GcpLimitCell.propTypes = { check: PropTypes.object, unit: PropTypes.string };
+
 function PoolTable({ report }) {
   const rows = report.pool || [];
+  const checks = (report.checks && report.checks.pool) || {};
   if (rows.length === 0) {
     return <p className="text-sm text-gray-500">No pool limits are set.</p>;
   }
@@ -101,6 +151,7 @@ function PoolTable({ report }) {
           <TableHead>Family</TableHead>
           <TableHead>Tier</TableHead>
           <TableHead>Used / lab-wide limit</TableHead>
+          <TableHead>GCP limit</TableHead>
           <TableHead>Default per-user share</TableHead>
           <TableHead>Usage by user</TableHead>
         </TableRow>
@@ -115,6 +166,9 @@ function PoolTable({ report }) {
               <TableCell>{tier}</TableCell>
               <TableCell>
                 <UsageBar used={row.used} limit={row.pool} unit={report.unit} />
+              </TableCell>
+              <TableCell>
+                <GcpLimitCell check={checks[row.key]} unit="chips" />
               </TableCell>
               <TableCell>
                 {row.default_share === null || row.default_share === undefined
@@ -207,7 +261,7 @@ export function formatReclaiming(reclaiming) {
   return parts.length === 0 ? '' : `Reclaiming ${parts.join(', ')}`;
 }
 
-function QueuedTable({ rows }) {
+function QueuedTable({ rows, checks }) {
   if (!rows || rows.length === 0) {
     return (
       <p className="text-sm text-gray-500">
@@ -221,6 +275,7 @@ function QueuedTable({ rows }) {
         <TableRow>
           <TableHead>Zone</TableHead>
           <TableHead>Requests / zone limit</TableHead>
+          <TableHead>GCP limit</TableHead>
           <TableHead>Default per-user share</TableHead>
           <TableHead>Requests by user</TableHead>
           <TableHead>Note</TableHead>
@@ -232,6 +287,9 @@ function QueuedTable({ rows }) {
             <TableCell className="font-mono">{row.zone}</TableCell>
             <TableCell>
               <UsageBar used={row.used} limit={row.limit} />
+            </TableCell>
+            <TableCell>
+              <GcpLimitCell check={(checks || {})[row.zone]} />
             </TableCell>
             <TableCell>
               {row.default_user_limit === null ||
@@ -256,18 +314,51 @@ function QueuedTable({ rows }) {
   );
 }
 
-QueuedTable.propTypes = { rows: PropTypes.array };
+QueuedTable.propTypes = { rows: PropTypes.array, checks: PropTypes.object };
+
+// The GCP rows to list: by default only those a SkyPilot limit is checked
+// against, unless none is.
+export function visibleGcpRows(rows, showAll) {
+  const checked = (rows || []).filter(
+    (row) => row.checked_for && row.checked_for.length > 0
+  );
+  return showAll || checked.length === 0 ? rows || [] : checked;
+}
 
 function GcpTable({ gcp }) {
-  const rows = (gcp && gcp.rows) || [];
+  const [showAll, setShowAll] = useState(false);
+  const allRows = (gcp && gcp.rows) || [];
   const errors = (gcp && gcp.errors) || [];
+  const rows = visibleGcpRows(allRows, showAll);
   return (
     <>
+      {gcp && gcp.fetched_at && (
+        <p className="text-xs text-gray-500 mb-2">
+          Read from GCP at{' '}
+          {new Date(gcp.fetched_at * 1000).toLocaleTimeString()}; the server
+          reuses a read for 10 minutes.
+        </p>
+      )}
       {errors.map((error) => (
         <p key={error} className="text-sm text-red-600 mb-2">
           {error}
         </p>
       ))}
+      {allRows.length > rows.length || showAll ? (
+        <div className="flex justify-between items-center mb-2">
+          <span className="text-sm text-gray-500">
+            {showAll
+              ? `All ${allRows.length} GCP TPU quotas.`
+              : `${rows.length} of ${allRows.length} GCP TPU quotas: the ones the SkyPilot limits are checked against.`}
+          </span>
+          <button
+            className="text-sm text-sky-blue hover:text-sky-blue-bright"
+            onClick={() => setShowAll(!showAll)}
+          >
+            {showAll ? 'Show checked only' : 'Show all'}
+          </button>
+        </div>
+      ) : null}
       {rows.length === 0 ? (
         <p className="text-sm text-gray-500">No GCP TPU quota was read.</p>
       ) : (
@@ -279,6 +370,7 @@ function GcpTable({ gcp }) {
               <TableHead>Applies to</TableHead>
               <TableHead>Limit</TableHead>
               <TableHead>Default</TableHead>
+              <TableHead>Checked for</TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
@@ -297,6 +389,9 @@ function GcpTable({ gcp }) {
                   {row.default_limit === null || row.default_limit === undefined
                     ? '-'
                     : row.default_limit}
+                </TableCell>
+                <TableCell className="text-sm font-mono">
+                  {(row.checked_for || []).join(', ') || '-'}
                 </TableCell>
               </TableRow>
             ))}
@@ -390,6 +485,29 @@ QuotaFileEditor.propTypes = {
   onSaved: PropTypes.func.isRequired,
 };
 
+// Every SkyPilot limit that GCP cannot satisfy, or that exceeds the limit it
+// is a share of.
+export function UnsatAlert({ alerts }) {
+  if (!alerts || alerts.length === 0) return null;
+  return (
+    <div
+      role="alert"
+      className="bg-red-50 border border-red-300 rounded-md p-3 mb-4 text-sm text-red-800"
+    >
+      <div className="font-medium mb-1">
+        The SkyPilot quota is not satisfiable by the GCP quota
+      </div>
+      <ul className="list-disc pl-5 space-y-0.5">
+        {alerts.map((alert) => (
+          <li key={alert}>{alert}</li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+UnsatAlert.propTypes = { alerts: PropTypes.array };
+
 export function TpuQuota() {
   const [report, setReport] = useState(null);
   const [isAdmin, setIsAdmin] = useState(false);
@@ -445,6 +563,7 @@ export function TpuQuota() {
               {report.error}
             </div>
           )}
+          <UnsatAlert alerts={report.checks && report.checks.alerts} />
           {report.usage_error && (
             <div className="bg-yellow-50 border border-yellow-200 rounded-md p-3 mb-4 text-sm text-yellow-800">
               Usage could not be read: {report.usage_error}
@@ -481,11 +600,14 @@ export function TpuQuota() {
               </>
             }
           >
-            <QueuedTable rows={report.queued_resources} />
+            <QueuedTable
+              rows={report.queued_resources}
+              checks={report.checks && report.checks.queued}
+            />
           </SectionCard>
           <SectionCard
             title="GCP quota limits for TPUs"
-            description="From the Service Usage API for the TPU API and Compute Engine. Buckets without a limit are left out."
+            description="From the Service Usage API for the TPU API and Compute Engine. The quota file's `gcp` section names the API and location each SkyPilot limit launches through, which picks the limit it is checked against."
           >
             <GcpTable gcp={report.gcp} />
           </SectionCard>
