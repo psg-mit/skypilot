@@ -25,7 +25,12 @@ import {
   isAdminUser,
   updateTpuQuota,
 } from '@/data/connectors/tpu-quota';
-import { TpuQuota, describeKey, usageFraction } from '@/components/tpu-quota';
+import {
+  TpuQuota,
+  describeKey,
+  formatQueuedUsers,
+  usageFraction,
+} from '@/components/tpu-quota';
 
 const FILE = 'unit: chips\npool:\n  v4-spot: 128\n';
 
@@ -45,10 +50,22 @@ const report = (overrides = {}) => ({
     },
   ],
   per_user: { default: { 'v4-spot': 32 }, alice: { 'v4-spot': 64 } },
+  per_user_queued_resources: {
+    default: { default: 12 },
+    alice: { 'us-central2-b': 25 },
+  },
   usage_by_user: {},
   usage_error: null,
   queued_resources: [
-    { zone: 'us-central2-b', limit: 50, used: 50, error: null },
+    {
+      zone: 'us-central2-b',
+      limit: 50,
+      default_user_limit: 12,
+      used: 50,
+      unowned: 48,
+      users: { alice: { used: 2, limit: 25 } },
+      error: null,
+    },
   ],
   gcp: {
     rows: [
@@ -82,6 +99,16 @@ test('usageFraction clamps and handles unknowns', () => {
   expect(usageFraction(4, null)).toBeNull();
 });
 
+test('formatQueuedUsers lists caps and requests no cluster owns', () => {
+  expect(
+    formatQueuedUsers(
+      { a: { used: 2, limit: 25 }, b: { used: 1, limit: null } },
+      3
+    )
+  ).toBe('a: 2/25, b: 1, no live cluster: 3');
+  expect(formatQueuedUsers({}, 0)).toBe('-');
+});
+
 test('shows the quota, zones and GCP limits read-only for a non-admin', async () => {
   getTpuQuota.mockResolvedValue(report());
   isAdminUser.mockResolvedValue(false);
@@ -94,6 +121,8 @@ test('shows the quota, zones and GCP limits read-only for a non-admin', async ()
     screen.getByText('us-central2-b', { selector: 'td.font-mono' })
   ).toBeTruthy();
   expect(screen.getByText('50 / 50')).toBeTruthy();
+  expect(screen.getByText('alice: 2/25, no live cluster: 48')).toBeTruthy();
+  expect(screen.getByText('queued requests, us-central2-b')).toBeTruthy();
   expect(screen.getByText('Preemptible TPU-V4 pod cores')).toBeTruthy();
   expect(
     screen.getByText('compute.googleapis.com: permission denied')

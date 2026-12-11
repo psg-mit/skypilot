@@ -19,7 +19,8 @@ from sky.utils import yaml_utils
 
 logger = sky_logging.init_logger(__name__)
 
-QUOTA_FILE_KEYS = ('unit', 'pool', 'per_user', 'queued_resources')
+QUOTA_FILE_KEYS = ('unit', 'pool', 'per_user', 'queued_resources',
+                   'per_user_queued_resources')
 # The services whose quotas govern TPUs: the TPU API (TPU VMs and queued
 # resources) and Compute Engine (TPU slices of the Compute Engine API).
 GCP_QUOTA_SERVICES = ('tpu.googleapis.com', 'compute.googleapis.com')
@@ -57,13 +58,14 @@ def parse_quota(content: str) -> tpu_quota.Quota:
     if unknown:
         raise ValueError(f'Unknown keys in the quota file: {unknown}. '
                          f'Expected only {list(QUOTA_FILE_KEYS)}.')
-    for section in ('pool', 'per_user', 'queued_resources'):
+    for section in QUOTA_FILE_KEYS[1:]:
         value = config.get(section)
         if value is not None and not isinstance(value, dict):
             raise ValueError(f'`{section}` must be a mapping.')
-    for user, limits in (config.get('per_user') or {}).items():
-        if limits is not None and not isinstance(limits, dict):
-            raise ValueError(f'`per_user.{user}` must be a mapping.')
+    for section in ('per_user', 'per_user_queued_resources'):
+        for user, limits in (config.get(section) or {}).items():
+            if limits is not None and not isinstance(limits, dict):
+                raise ValueError(f'`{section}.{user}` must be a mapping.')
     try:
         quota = tpu_quota.Quota.from_dict(config)
     except (TypeError, ValueError) as e:
@@ -83,6 +85,11 @@ def parse_quota(content: str) -> tpu_quota.Quota:
         if value < 0:
             raise ValueError(f'`queued_resources.{zone}` is negative: '
                              f'{value}.')
+    for user, limits in quota.per_user_queued_resources.items():
+        for zone, value in limits.items():
+            if value < 0:
+                raise ValueError(f'`per_user_queued_resources.{user}.{zone}` '
+                                 f'is negative: {value}.')
     return quota
 
 
@@ -119,6 +126,9 @@ def _queued_zones(quota: tpu_quota.Quota) -> List[str]:
         zone for zone in quota.queued_resources
         if zone != tpu_quota.DEFAULT_ZONE_KEY
     }
+    for limits in quota.per_user_queued_resources.values():
+        zones.update(
+            zone for zone in limits if zone != tpu_quota.DEFAULT_ZONE_KEY)
     for record in tpu_quota._cluster_records():  # pylint: disable=protected-access
         launched = getattr(record.get('handle'), 'launched_resources', None)
         zone = getattr(launched, 'zone', None)
@@ -129,19 +139,47 @@ def _queued_zones(quota: tpu_quota.Quota) -> List[str]:
     return sorted(zones)
 
 
+def _default_queued_user_limit(quota: tpu_quota.Quota,
+                               zone: str) -> Optional[int]:
+    """The cap of a user with no entry of their own in a zone."""
+    limits = quota.per_user_queued_resources.get('default') or {}
+    for key in (zone, tpu_quota.DEFAULT_ZONE_KEY):
+        if key in limits:
+            return limits[key]
+    return None
+
+
 def _queued_rows(quota: tpu_quota.Quota) -> List[Dict[str, Any]]:
+    """Each zone's requests against its cap, and each user's against theirs.
+
+    ``unowned`` is the requests that count in the zone's total but against no
+    user: those no live cluster owns.
+    """
     rows = []
     for zone in _queued_zones(quota):
         row: Dict[str, Any] = {
             'zone': zone,
             'limit': quota.queued_limit(zone),
+            'default_user_limit': _default_queued_user_limit(quota, zone),
             'used': None,
+            'unowned': None,
+            'users': {},
             'error': None,
         }
         try:
-            row['used'] = tpu_quota.queued_usage(zone)
+            used, by_user = tpu_quota.queued_usage(zone)
         except Exception as e:  # pylint: disable=broad-except
             row['error'] = common_utils.format_exception(e)
+            rows.append(row)
+            continue
+        row['used'] = used
+        row['unowned'] = used - sum(by_user.values())
+        row['users'] = {
+            user: {
+                'used': count,
+                'limit': quota.queued_user_limit(user, zone),
+            } for user, count in sorted(by_user.items()) if count
+        }
         rows.append(row)
     return rows
 
@@ -237,6 +275,7 @@ def quota_report() -> Dict[str, Any]:
         'unit': None,
         'pool': [],
         'per_user': {},
+        'per_user_queued_resources': {},
         'usage_by_user': {},
         'usage_error': None,
         'queued_resources': [],
@@ -254,6 +293,7 @@ def quota_report() -> Dict[str, Any]:
         return report
     report['unit'] = quota.unit
     report['per_user'] = quota.per_user
+    report['per_user_queued_resources'] = quota.per_user_queued_resources
     try:
         pool = _pool_rows(quota)
         report['pool'] = pool['rows']

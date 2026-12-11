@@ -21,6 +21,9 @@ per_user:
 queued_resources:
   default: 50
   europe-west4-a: 200
+per_user_queued_resources:
+  default: {default: 12, europe-west4-a: 50}
+  alice: {us-central2-b: 25}
 """
 
 
@@ -46,6 +49,7 @@ def no_gcp(monkeypatch):
 
 def _cluster(user, acc, use_spot, zone=None, queued=False, name='c'):
     handle = mock.MagicMock()
+    handle.cluster_name_on_cloud = f'{name}-abcd'
     handle.launched_resources.accelerators = {acc: 1}
     handle.launched_resources.use_spot = use_spot
     handle.launched_resources.zone = zone
@@ -73,6 +77,9 @@ def _cluster(user, acc, use_spot, zone=None, queued=False, name='c'):
     ('pool: {v4: 8}\nper_user: {default: {v6e: 4}}\n', 'does not have'),
     ('pool: {v4: 8}\nper_user: {default: {v4: -4}}\n', 'is negative'),
     ('queued_resources: {default: -1}\n', 'is negative'),
+    ('per_user_queued_resources: {bob: 4}\n',
+     '`per_user_queued_resources.bob` must be'),
+    ('per_user_queued_resources: {default: {default: -1}}\n', 'is negative'),
 ])
 def test_parse_quota_rejects(content, message):
     with pytest.raises(ValueError, match=message):
@@ -114,9 +121,14 @@ def test_report_usage_and_zones(quota_path, no_gcp, monkeypatch):
     monkeypatch.setattr(tpu_quota, '_job_records', lambda: [])
     monkeypatch.setattr(tpu_quota, '_running_requests', lambda: [])
     listed = {
-        'us-central2-b': (50, set()),
-        'us-east5-b': (3, set()),
-        'europe-west4-a': (7, set()),
+        'us-central2-b': (50, {
+            'a-abcd': 1,
+            'b-abcd': 1
+        }),
+        'us-east5-b': (3, {
+            'd-abcd': 1
+        }),
+        'europe-west4-a': (7, {}),
     }
     monkeypatch.setattr(tpu_quota, '_zone_queued_resources',
                         lambda zone: listed[zone])
@@ -153,23 +165,44 @@ def test_report_usage_and_zones(quota_path, no_gcp, monkeypatch):
     assert report['per_user']['alice'] == {'v4-spot': 64}
     # The named zone and the zones of live queued-resource clusters; the
     # on-demand cluster without a queued resource adds no zone of its own.
+    assert report['per_user_queued_resources']['alice'] == {'us-central2-b': 25}
+    # Requests no live cluster owns count in `unowned`, against no user.
     assert report['queued_resources'] == [
         {
             'zone': 'europe-west4-a',
             'limit': 200,
+            'default_user_limit': 50,
             'used': 7,
+            'unowned': 7,
+            'users': {},
             'error': None
         },
         {
             'zone': 'us-central2-b',
             'limit': 50,
+            'default_user_limit': 12,
             'used': 50,
+            'unowned': 48,
+            'users': {
+                'alice': {
+                    'used': 2,
+                    'limit': 25
+                }
+            },
             'error': None
         },
         {
             'zone': 'us-east5-b',
             'limit': 50,
+            'default_user_limit': 12,
             'used': 3,
+            'unowned': 2,
+            'users': {
+                'bob': {
+                    'used': 1,
+                    'limit': 12
+                }
+            },
             'error': None
         },
     ]

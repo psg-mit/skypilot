@@ -136,12 +136,22 @@ function PoolTable({ report }) {
 
 PoolTable.propTypes = { report: PropTypes.object.isRequired };
 
-function OverridesTable({ perUser }) {
+function OverridesTable({ perUser, perUserQueued }) {
   const rows = [];
   Object.entries(perUser || {}).forEach(([user, limits]) => {
     if (user === 'default') return;
     Object.entries(limits || {}).forEach(([key, limit]) => {
       rows.push({ user, key, limit });
+    });
+  });
+  Object.entries(perUserQueued || {}).forEach(([user, limits]) => {
+    if (user === 'default') return;
+    Object.entries(limits || {}).forEach(([zone, limit]) => {
+      rows.push({
+        user,
+        key: `queued requests, ${zone === 'default' ? 'any zone' : zone}`,
+        limit,
+      });
     });
   });
   if (rows.length === 0) {
@@ -154,7 +164,7 @@ function OverridesTable({ perUser }) {
       <TableHeader>
         <TableRow>
           <TableHead>User</TableHead>
-          <TableHead>Key</TableHead>
+          <TableHead>Limit on</TableHead>
           <TableHead>Share</TableHead>
         </TableRow>
       </TableHeader>
@@ -171,7 +181,22 @@ function OverridesTable({ perUser }) {
   );
 }
 
-OverridesTable.propTypes = { perUser: PropTypes.object };
+OverridesTable.propTypes = {
+  perUser: PropTypes.object,
+  perUserQueued: PropTypes.object,
+};
+
+// 'alice: 2/25, bob: 1/12, no live cluster: 48' -- each user's requests
+// against their cap, then the requests no live cluster owns.
+export function formatQueuedUsers(users, unowned) {
+  const parts = Object.entries(users || {}).map(([user, entry]) =>
+    entry.limit === null || entry.limit === undefined
+      ? `${user}: ${entry.used}`
+      : `${user}: ${entry.used}/${entry.limit}`
+  );
+  if (unowned) parts.push(`no live cluster: ${unowned}`);
+  return parts.length === 0 ? '-' : parts.join(', ');
+}
 
 function QueuedTable({ rows }) {
   if (!rows || rows.length === 0) {
@@ -186,7 +211,9 @@ function QueuedTable({ rows }) {
       <TableHeader>
         <TableRow>
           <TableHead>Zone</TableHead>
-          <TableHead>Requests / limit</TableHead>
+          <TableHead>Requests / zone limit</TableHead>
+          <TableHead>Default per-user cap</TableHead>
+          <TableHead>Requests by user</TableHead>
           <TableHead>Note</TableHead>
         </TableRow>
       </TableHeader>
@@ -196,6 +223,15 @@ function QueuedTable({ rows }) {
             <TableCell className="font-mono">{row.zone}</TableCell>
             <TableCell>
               <UsageBar used={row.used} limit={row.limit} />
+            </TableCell>
+            <TableCell>
+              {row.default_user_limit === null ||
+              row.default_user_limit === undefined
+                ? 'none'
+                : row.default_user_limit}
+            </TableCell>
+            <TableCell className="text-sm">
+              {formatQueuedUsers(row.users, row.unowned)}
             </TableCell>
             <TableCell className="text-sm text-gray-600">
               {row.error ||
@@ -417,11 +453,14 @@ export function TpuQuota() {
             <PoolTable report={report} />
           </SectionCard>
           <SectionCard title="Per-user overrides">
-            <OverridesTable perUser={report.per_user} />
+            <OverridesTable
+              perUser={report.per_user}
+              perUserQueued={report.per_user_queued_resources}
+            />
           </SectionCard>
           <SectionCard
             title="Queued-resource requests"
-            description="TPU API requests per zone, waiting or active, spot or on-demand, as GCP lists them."
+            description="TPU API requests per zone, waiting or active, spot or on-demand, as GCP lists them. A user at their cap waits even when the zone has room."
           >
             <QueuedTable rows={report.queued_resources} />
           </SectionCard>
