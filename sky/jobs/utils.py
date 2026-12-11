@@ -195,11 +195,22 @@ def terminate_cluster(
     graceful: bool = False,
     graceful_timeout: Optional[int] = None,
 ) -> None:
-    """Terminate the cluster."""
-    from sky import core  # pylint: disable=import-outside-toplevel
+    """Terminate the cluster through a `sky.down` request for it.
 
-    # Pin the active workspace to the cluster's recorded workspace before
-    # calling `core.down`. Controller-side callers (cancel and recovery
+    The controller's callers (cancel, recovery and cleanup) run outside any
+    API request for this cluster. `core.down` there tears a cluster with
+    queued Cloud TPU resources down against the GCP provisioner's ownership
+    fence (`queued_resource_wait.validate_teardown`), which accepts a
+    teardown only from inside a request for that very cluster and refuses
+    every other with "TPU teardown ownership mismatch", leaving the cluster
+    and its queued resource behind. A `sky.down` request is that request,
+    as the serve controller's replica teardown already sends.
+    """
+    # pylint: disable=import-outside-toplevel
+    from sky.client import sdk
+
+    # Pin the active workspace to the cluster's recorded workspace around
+    # the `sky.down` request. Controller-side callers (cancel and recovery
     # teardown paths) run in the system/daemon process, without this pin
     # `skypilot_config.get_active_workspace()` falls back to the default
     # workspace and the owner-identity check at
@@ -237,9 +248,10 @@ def terminate_cluster(
                 skypilot_config.local_active_workspace_ctx(cluster_workspace)
                 if cluster_workspace else contextlib.nullcontext())
             with workspace_ctx:
-                core.down(cluster_name,
-                          graceful=graceful,
-                          graceful_timeout=graceful_timeout)
+                request_id = sdk.down(cluster_name,
+                                      graceful=graceful,
+                                      graceful_timeout=graceful_timeout)
+            sdk.get(request_id)
             return
         except exceptions.ClusterDoesNotExist:
             # The cluster is already down.

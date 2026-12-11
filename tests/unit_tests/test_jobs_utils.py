@@ -18,7 +18,14 @@ _SIGNAL_FILE_CONST = (
     'sky.jobs.constants.JOBS_CONSOLIDATION_RELOADED_SIGNAL_FILE')
 
 
-@mock.patch('sky.core.down')
+@pytest.fixture(autouse=True)
+def _no_wait_on_down_requests():
+    """`terminate_cluster` waits on its sky.down request; no server here."""
+    with mock.patch('sky.client.sdk.get') as get:
+        yield get
+
+
+@mock.patch('sky.client.sdk.down')
 @mock.patch('sky.usage.usage_lib.messages.usage.set_internal')
 def test_terminate_cluster_retry_on_value_error(mock_set_internal,
                                                 mock_sky_down) -> None:
@@ -26,7 +33,7 @@ def test_terminate_cluster_retry_on_value_error(mock_set_internal,
     mock_sky_down.side_effect = [
         ValueError('Mock error 1'),
         ValueError('Mock error 2'),
-        None,
+        'down-request',
     ]
 
     # Call should succeed after retries
@@ -44,7 +51,7 @@ def test_terminate_cluster_retry_on_value_error(mock_set_internal,
     assert mock_set_internal.call_count == 3
 
 
-@mock.patch('sky.core.down')
+@mock.patch('sky.client.sdk.down')
 @mock.patch('sky.usage.usage_lib.messages.usage.set_internal')
 def test_terminate_cluster_handles_nonexistent_cluster(mock_set_internal,
                                                        mock_sky_down) -> None:
@@ -361,7 +368,7 @@ def test_job_recovery_skips_autostopping():
 # ======== Graceful cancel tests ========
 
 
-@mock.patch('sky.core.down')
+@mock.patch('sky.client.sdk.down')
 @mock.patch('sky.usage.usage_lib.messages.usage.set_internal')
 def test_terminate_cluster_graceful(mock_set_internal, mock_sky_down) -> None:
     """Test terminate_cluster passes graceful params to core.down."""
@@ -373,7 +380,7 @@ def test_terminate_cluster_graceful(mock_set_internal, mock_sky_down) -> None:
     assert mock_set_internal.call_count == 1
 
 
-@mock.patch('sky.core.down')
+@mock.patch('sky.client.sdk.down')
 @mock.patch('sky.usage.usage_lib.messages.usage.set_internal')
 def test_terminate_cluster_graceful_no_timeout(mock_set_internal,
                                                mock_sky_down) -> None:
@@ -386,7 +393,7 @@ def test_terminate_cluster_graceful_no_timeout(mock_set_internal,
 
 
 @mock.patch('sky.jobs.utils.global_user_state.get_cluster_from_name')
-@mock.patch('sky.core.down')
+@mock.patch('sky.client.sdk.down')
 @mock.patch('sky.usage.usage_lib.messages.usage.set_internal')
 def test_terminate_cluster_pins_active_workspace_from_cluster_record(
         mock_set_internal, mock_sky_down, mock_get_cluster) -> None:
@@ -418,11 +425,12 @@ def test_terminate_cluster_pins_active_workspace_from_cluster_record(
     assert observed_workspace == [
         'team-a'
     ], (f'Expected active workspace to be pinned to the cluster row '
-        f"workspace 'team-a' during core.down, got: {observed_workspace}")
+        f"workspace 'team-a' during the down request, got: {observed_workspace}"
+       )
 
 
 @mock.patch('sky.jobs.utils.global_user_state.get_cluster_from_name')
-@mock.patch('sky.core.down')
+@mock.patch('sky.client.sdk.down')
 @mock.patch('sky.usage.usage_lib.messages.usage.set_internal')
 def test_terminate_cluster_no_record_skips_workspace_pin(
         mock_set_internal, mock_sky_down, mock_get_cluster) -> None:
@@ -444,7 +452,7 @@ def test_terminate_cluster_no_record_skips_workspace_pin(
 @mock.patch('sky.jobs.utils.global_user_state.get_cluster_from_name')
 @mock.patch('sky.jobs.utils.time.sleep'
            )  # Don't actually sleep between retries.
-@mock.patch('sky.core.down')
+@mock.patch('sky.client.sdk.down')
 @mock.patch('sky.usage.usage_lib.messages.usage.set_internal')
 def test_terminate_cluster_retry_reenters_workspace_ctx(
         mock_set_internal, mock_sky_down, mock_sleep, mock_get_cluster) -> None:
@@ -1630,3 +1638,30 @@ class TestTransientStatusCheckWindow:
                 'the configured retry budget was not honored')
             window.next_backoff()
             assert window.exhausted
+
+
+@mock.patch('sky.client.sdk.get')
+@mock.patch('sky.client.sdk.down', return_value='down-request')
+@mock.patch('sky.usage.usage_lib.messages.usage.set_internal')
+def test_terminate_cluster_sends_down_request_not_core_down(
+        mock_set_internal, mock_sky_down, mock_sdk_get) -> None:
+    """The teardown is a sky.down request for the cluster, waited on: core.down
+    in the controller's process runs outside any request for the cluster,
+    which the GCP queued-resource ownership fence refuses."""
+    with mock.patch('sky.core.down') as core_down:
+        utils.terminate_cluster('test-cluster')
+    mock_sky_down.assert_called_once_with('test-cluster',
+                                          graceful=False,
+                                          graceful_timeout=None)
+    mock_sdk_get.assert_called_once_with('down-request')
+    core_down.assert_not_called()
+
+
+@mock.patch('sky.client.sdk.down', return_value='down-request')
+@mock.patch('sky.usage.usage_lib.messages.usage.set_internal')
+def test_terminate_cluster_nonexistent_reported_by_request(
+        mock_set_internal, mock_sky_down, _no_wait_on_down_requests) -> None:
+    """The server answers the request with ClusterDoesNotExist: done."""
+    _no_wait_on_down_requests.side_effect = ClusterDoesNotExist('test-cluster')
+    utils.terminate_cluster('test-cluster')
+    assert mock_sky_down.call_count == 1
