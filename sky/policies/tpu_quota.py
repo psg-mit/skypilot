@@ -23,6 +23,9 @@ the file changes the quota without restarting the API server:
     queued_resources:    # TPU API queued-resource requests per zone
       default: 50
       europe-west4-a: 200
+    per_user_queued_resources:  # each user's cap on them per zone
+      default: {default: 12, europe-west4-a: 50}
+      alice: {default: 25}
 
 Families are the version token of the accelerator name: ``tpu-v5p-8`` is
 ``v5p``, ``tpu-v5litepod-4`` is ``v5litepod``, ``tpu-v6e-8`` is ``v6e``.
@@ -49,6 +52,17 @@ neither is not governed. Only a launch whose resources set
 names its zone, or a region whose TPU zones the catalog lists; it is parked
 only when every candidate zone is full, and a launch with no zone or region,
 or with several candidate resources, is not gated by this cap.
+
+``per_user_queued_resources`` caps each user's queued-resource requests per
+zone, so one user cannot hold every request a zone allows. A user's limit for
+a zone is, in order, their own entry's zone key, their own entry's
+``default``, the ``default`` entry's zone key, and the ``default`` entry's
+``default``; a user with none of these has only the zone's cap. Unlike the
+TPU shares, this cap is hard: GCP counts an active request as long as its
+TPU runs, so a borrowed request would not come back until the borrower's
+cluster went down. A request counts against the user who owns the cluster
+named by its nodes' cluster-name label; a request that no live cluster owns
+counts against the zone only.
 
 Usage is counted from the clusters of all users that are UP or INIT,
 including the clusters that the jobs and serve controllers launch (managed job
@@ -164,6 +178,8 @@ class Quota:
     pool: Dict[str, int]
     per_user: Dict[str, Dict[str, int]]
     queued_resources: Dict[str, int] = dataclasses.field(default_factory=dict)
+    per_user_queued_resources: Dict[str, Dict[str, int]] = dataclasses.field(
+        default_factory=dict)
 
     @classmethod
     def from_dict(cls, config: Dict[str, Any]) -> 'Quota':
@@ -180,10 +196,16 @@ class Quota:
             str(k): int(v)
             for k, v in (config.get('queued_resources') or {}).items()
         }
+        per_user_queued = {
+            str(user): {str(k): int(v) for k, v in (limits or {}).items()}
+            for user, limits in (
+                config.get('per_user_queued_resources') or {}).items()
+        }
         return cls(unit=unit,
                    pool=pool,
                    per_user=per_user,
-                   queued_resources=queued)
+                   queued_resources=queued,
+                   per_user_queued_resources=per_user_queued)
 
     def user_limit(self, user: str, key: str) -> int:
         """The user's share of a quota key, falling back to default and pool."""
@@ -221,6 +243,21 @@ class Quota:
         if zone in self.queued_resources:
             return self.queued_resources[zone]
         return self.queued_resources.get(DEFAULT_ZONE_KEY)
+
+    def queued_user_limit(self, user: str, zone: str) -> Optional[int]:
+        """The user's cap on queued-resource requests in a zone, or None."""
+        for limits in (self.per_user_queued_resources.get(user),
+                       self.per_user_queued_resources.get('default')):
+            if limits is None:
+                continue
+            for key in (zone, DEFAULT_ZONE_KEY):
+                if key in limits:
+                    return limits[key]
+        return None
+
+    @property
+    def governs_queued_resources(self) -> bool:
+        return bool(self.queued_resources or self.per_user_queued_resources)
 
 
 def quota_file_path() -> str:
@@ -572,12 +609,12 @@ def pending_reservations(visible_clusters: Set[str],
     ]
 
 
-def _zone_queued_resources(zone: str) -> Tuple[int, Set[str]]:
-    """The zone's queued-resource requests, and the clusters that own them.
+def _zone_queued_resources(zone: str) -> Tuple[int, Dict[str, int]]:
+    """The zone's queued-resource requests, and how many each cluster owns.
 
     Lists every request in the zone, whatever its state and owner, since GCP
     counts all of them against the zone's limit. A request's owner is the
-    cluster-name label of its nodes.
+    cluster-name label of its nodes, keyed by the cluster's name on the cloud.
     """
     # pylint: disable=import-outside-toplevel
     from sky.clouds import gcp as gcp_cloud
@@ -587,7 +624,7 @@ def _zone_queued_resources(zone: str) -> Tuple[int, Set[str]]:
     ).locations().queuedResources()
     request = resources.list(parent=f'projects/{project_id}/locations/{zone}')
     count = 0
-    owners: Set[str] = set()
+    owners: Dict[str, int] = {}
     while request is not None:
         response = request.execute(num_retries=2)
         if response.get('unreachable'):
@@ -599,17 +636,20 @@ def _zone_queued_resources(zone: str) -> Tuple[int, Set[str]]:
                 owner = spec.get('node', {}).get('labels',
                                                  {}).get(_CLUSTER_NAME_LABEL)
                 if owner:
-                    owners.add(owner)
+                    owners[owner] = owners.get(owner, 0) + 1
+                    break
         request = resources.list_next(request, response)
     return count, owners
 
 
-def queued_usage(zone: str) -> int:
-    """The queued-resource requests in a zone, counting admitted launches.
+def queued_usage(zone: str) -> Tuple[int, Dict[str, int]]:
+    """The queued-resource requests in a zone, in total and per user.
 
     GCP's list of the zone's requests, plus the requests of admitted launches
-    whose cluster has none listed yet. A failure to list parks the request,
-    since admitting it blind could exceed the zone's limit.
+    whose cluster has none listed yet. A listed request counts against the
+    user of the live cluster that owns it; one that no live cluster owns
+    counts in the total only. A failure to list parks the request, since
+    admitting it blind could exceed the zone's limit.
     """
     try:
         count, owners = _zone_queued_resources(zone)
@@ -617,20 +657,32 @@ def queued_usage(zone: str) -> int:
         raise paused_error(f'Failed to list the queued resources in {zone} '
                            'for the TPU quota: '
                            f'{common_utils.format_exception(e)}') from e
-    names_on_cloud = {
-        str(record.get('name')): getattr(record.get('handle'),
-                                         'cluster_name_on_cloud', None)
-        for record in _cluster_records()
-    }
+    names_on_cloud: Dict[str, str] = {}
+    users_on_cloud: Dict[str, str] = {}
+    for record in _cluster_records():
+        name_on_cloud = getattr(record.get('handle'), 'cluster_name_on_cloud',
+                                None)
+        if not isinstance(name_on_cloud, str):
+            continue
+        names_on_cloud[str(record.get('name'))] = name_on_cloud
+        users_on_cloud[name_on_cloud] = str(record.get('user_name') or '')
+    by_user: Dict[str, int] = {}
+    for name_on_cloud, owned in owners.items():
+        user = users_on_cloud.get(name_on_cloud)
+        if user is not None:
+            by_user[user] = by_user.get(user, 0) + owned
     for reservation in admitted_reservations():
         queued = reservation.get('queued')
         if not queued or queued.get('zone') != zone:
             continue
         name_on_cloud = names_on_cloud.get(str(reservation.get('cluster')))
-        if isinstance(name_on_cloud, str) and name_on_cloud in owners:
+        if name_on_cloud is not None and name_on_cloud in owners:
             continue
-        count += int(queued.get('count', 0))
-    return count
+        amount = int(queued.get('count', 0))
+        user = str(reservation.get('user') or '')
+        count += amount
+        by_user[user] = by_user.get(user, 0) + amount
+    return count, by_user
 
 
 def _admission_lock() -> locks.DistributedLock:
@@ -683,7 +735,7 @@ class TPUQuotaPolicy(admin_policy.AdminPolicy):
             return passthrough
         demand = quota.fold(task_demand(user_request.task, quota.unit))
         queued = None
-        if gated and quota.queued_resources:
+        if gated and quota.governs_queued_resources:
             try:
                 queued = task_queued_demand(user_request.task)
             except Exception as e:  # pylint: disable=broad-except
@@ -772,21 +824,28 @@ class TPUQuotaPolicy(admin_policy.AdminPolicy):
         if queued is None:
             return None
         zones, count = queued
-        if any(quota.queued_limit(zone) is None for zone in zones):
+        if any(
+                quota.queued_limit(zone) is None and
+                quota.queued_user_limit(user, zone) is None for zone in zones):
             # The launch can land in a zone that is not governed.
             return None
         full = []
         for zone in zones:
             limit = quota.queued_limit(zone)
-            assert limit is not None
-            used = queued_usage(zone)
-            if used + count <= limit:
+            user_limit = quota.queued_user_limit(user, zone)
+            used, by_user = queued_usage(zone)
+            mine = by_user.get(user, 0)
+            zone_fits = limit is None or used + count <= limit
+            user_fits = user_limit is None or mine + count <= user_limit
+            if zone_fits and user_fits:
                 break
-            full.append(f'{zone} {used}/{limit}')
+            full.append(f'{zone}: {user} at {mine}/'
+                        f'{"-" if user_limit is None else user_limit}, '
+                        f'zone at {used}/{"-" if limit is None else limit}')
         else:
             cls.park(f'[tpu-quota queued-resources] {user} waits for {count} '
-                     'queued-resource request(s): every candidate zone is '
-                     f'full ({", ".join(full)}).')
+                     'queued-resource request(s): no candidate zone has room '
+                     f'({"; ".join(full)}).')
         if len(zones) != 1:
             return None
         return {'zone': zones[0], 'count': count}
