@@ -162,6 +162,12 @@ def usage(monkeypatch):
     monkeypatch.setattr(tpu_quota, '_running_requests',
                         lambda: state['running'])
     monkeypatch.setattr(tpu_quota, '_admission_lock', lambda: state['lock'])
+    # Clusters with an active launch request: by default every cluster.
+    state['launching'] = None
+    monkeypatch.setattr(
+        tpu_quota, '_active_launch_clusters',
+        lambda: set(str(c.get('name')) for c in state['clusters'])
+        if state['launching'] is None else state['launching'])
 
     def zone_queued_resources(zone):
         value = state['queued'].get(zone, (0, {}))
@@ -1113,6 +1119,10 @@ def test_queued_usage_counts_unlisted_reservations(usage):
                         name='unlisted',
                         status=status_lib.ClusterStatus.INIT)
     unlisted['handle'].cluster_name_on_cloud = 'unlisted-abcd'
+    unlisted['handle'].launched_resources.zone = 'us-central2-b'
+    unlisted['handle'].launched_resources.accelerator_args = {
+        'gcp_queued_resource': True
+    }
     usage['clusters'] = [listed, unlisted]
     usage['queued']['us-central2-b'] = (4, {
         'listed-abcd': ['ACTIVE'],
@@ -1133,7 +1143,8 @@ def test_queued_usage_counts_unlisted_reservations(usage):
     usage['running'] = [
         # Its queued resource is listed: GCP's count includes it.
         running('r1', 'listed'),
-        # Its cluster exists but has no queued resource listed yet.
+        # Its cluster exists but has no queued resource listed yet: the
+        # cluster counts it, not the reservation.
         running('r2', 'unlisted'),
         # Its cluster is not visible yet.
         running('r3', 'not-yet'),
@@ -1410,3 +1421,153 @@ def test_share_alone_gates_zone_without_zone_cap(quota_file, usage):
     with pytest.raises(exceptions.ExecutionPausedError,
                        match='bob at 1/1, zone at 40/-'):
         _apply(_queued_request('bob', _queued_task(zone='us-central2-b')))
+
+
+def test_unavailable_zone_is_not_gated(quota_file, usage):
+    quota_file(_QUEUED_LIMITS)
+    error = RuntimeError('Location us-central1-b is not found or access is '
+                         'unauthorized.')
+    error.resp = SimpleNamespace(status=403)
+    usage['queued']['us-central2-b'] = error
+    _apply(
+        _queued_request('bob',
+                        _queued_task(zone='us-central2-b'),
+                        cluster_name='w1'))
+    assert 'queued' not in usage['admitted'][-1]
+    # Any other listing failure still parks.
+    error.resp = SimpleNamespace(status=500)
+    with pytest.raises(exceptions.ExecutionPausedError,
+                       match='Failed to list the queued resources'):
+        _apply(_queued_request('bob', _queued_task(zone='us-central2-b')))
+
+
+def test_job_cluster_launch_is_gated_on_queued_resources_only(
+        quota_file, usage):
+    quota_file({
+        **_PER_USER_QUEUED_LIMITS, 'pool': {
+            'v4-spot': 4
+        },
+        'per_user': {
+            'default': {
+                'v4-spot': 4
+            }
+        }
+    })
+    usage['clusters'] = [_owned('w1', 'bob', 'w1-abcd')]
+    usage['queued']['us-central2-b'] = (10, {'w1-abcd': _waiting(10)})
+    launch_cluster = request_names.AdminPolicyRequestName.JOBS_LAUNCH_CLUSTER
+    request = _queued_request('bob', _queued_task(zone='us-central2-b'))
+    request.request_name = launch_cluster
+    # The zone is full: a job's cluster launch (a job back from a reclaim or
+    # a preemption) waits like any other launch.
+    with pytest.raises(exceptions.ExecutionPausedError, match='zone at 10/10'):
+        _apply(request)
+    # With room, it is admitted without being gated on TPU shares, though
+    # bob's v4-spot share is already in use: the job's submission was gated.
+    usage['queued']['us-central2-b'] = (1, {'w1-abcd': _waiting()})
+    usage['clusters'].append(_cluster('bob', {'tpu-v4-8': 1}, name='w2'))
+    usage['clusters'][-1]['handle'].launched_resources.use_spot = True
+    _apply(request)
+    assert usage['admitted'][-1]['demand'] == {}
+    # A job's submission is not gated on queued resources.
+    request.request_name = request_names.AdminPolicyRequestName.JOBS_LAUNCH
+    usage['queued']['us-central2-b'] = (10, {'w1-abcd': _waiting(10)})
+    with pytest.raises(exceptions.ExecutionPausedError, match='v4-spot'):
+        _apply(request)
+
+
+def test_launching_cluster_counts_before_gcp_lists_it(usage):
+    """A launch waiting for TPU capacity is not RUNNING and carries no
+    reservation, and GCP lists its request a while after creating it: its
+    cluster counts it meanwhile."""
+    waiting = _owned('c1', 'carol', 'c1-abcd')
+    waiting['status'] = status_lib.ClusterStatus.INIT
+    waiting['num_nodes'] = 2
+    waiting['handle'].launched_resources.zone = 'us-central2-b'
+    waiting['handle'].launched_resources.accelerator_args = {
+        'gcp_queued_resource': True
+    }
+    elsewhere = _owned('c2', 'carol', 'c2-abcd')
+    elsewhere['handle'].launched_resources.zone = 'europe-west4-a'
+    elsewhere['handle'].launched_resources.accelerator_args = {
+        'gcp_queued_resource': True
+    }
+    not_queued = _owned('c3', 'carol', 'c3-abcd')
+    not_queued['handle'].launched_resources.zone = 'us-central2-b'
+    not_queued['handle'].launched_resources.accelerator_args = {}
+    usage['clusters'] = [waiting, elsewhere, not_queued]
+    usage['queued']['us-central2-b'] = (5, {'other': _waiting(5)})
+    used, by_user, holdings = tpu_quota.queued_snapshot('us-central2-b')
+    assert used == 7
+    assert by_user == {'carol': 2}
+    assert [(h.cluster, h.states, h.active) for h in holdings
+           ] == [('c1', ['PENDING', 'PENDING'], False)]
+    # Once GCP lists it, it counts once.
+    usage['queued']['us-central2-b'] = (7, {
+        'other': _waiting(5),
+        'c1-abcd': _waiting(2)
+    })
+    assert tpu_quota.queued_snapshot('us-central2-b')[:2] == (7, {'carol': 2})
+
+
+def _launching(name, user, zone='us-central2-b'):
+    record = _owned(name, user, f'{name}-abcd')
+    record['status'] = status_lib.ClusterStatus.INIT
+    record['handle'].launched_resources.zone = zone
+    record['handle'].launched_resources.accelerator_args = {
+        'gcp_queued_resource': True
+    }
+    return record
+
+
+def test_relaunch_does_not_count_its_own_cluster(quota_file, usage):
+    quota_file(_PER_USER_QUEUED_LIMITS)
+    # alice's job cluster lost its request (a reclaim or a preemption) and
+    # its record is back in INIT while the controller relaunches it.
+    usage['clusters'] = [_launching('j1', 'alice')]
+    usage['queued']['us-central2-b'] = (9, {'other': _waiting(9)})
+    _apply(
+        _queued_request('alice',
+                        _queued_task(zone='us-central2-b'),
+                        cluster_name='j1'))
+    assert usage['admitted'][-1]['queued'] == {
+        'zone': 'us-central2-b',
+        'count': 1
+    }
+    # Another launch still counts j1's pending request.
+    with pytest.raises(exceptions.ExecutionPausedError, match='zone at 10/10'):
+        _apply(
+            _queued_request('bob',
+                            _queued_task(zone='us-central2-b'),
+                            cluster_name='b1'))
+
+
+def test_launch_on_cluster_holding_requests_is_not_gated(quota_file, usage):
+    quota_file(_PER_USER_QUEUED_LIMITS)
+    usage['clusters'] = [_owned('w1', 'bob', 'w1-abcd')]
+    usage['queued']['us-central2-b'] = (10, {'w1-abcd': ['ACTIVE']})
+    # `sky launch` on bob's cluster that is up: no new request.
+    _apply(
+        _queued_request('bob',
+                        _queued_task(zone='us-central2-b'),
+                        cluster_name='w1'))
+    assert 'queued' not in usage['admitted'][-1]
+
+
+def test_stale_init_record_without_active_launch_is_not_counted(usage):
+    stale = _launching('j1', 'alice')
+    live = _launching('j2', 'alice')
+    usage['clusters'] = [stale, live]
+    usage['launching'] = {'j2'}
+    usage['queued']['us-central2-b'] = (3, {'other': _waiting(3)})
+    used, by_user, holdings = tpu_quota.queued_snapshot('us-central2-b')
+    assert (used, by_user) == (4, {'alice': 1})
+    assert [h.cluster for h in holdings] == ['j2']
+
+
+def test_request_db_names_match_what_the_executor_stores():
+    """The filters must use the stored names, which carry the 'sky.' prefix:
+    with the bare names, no parked or running request was ever found."""
+    assert tpu_quota._GATED_REQUEST_DB_NAMES == (
+        'sky.launch',  # pylint: disable=protected-access
+        'sky.jobs.launch')

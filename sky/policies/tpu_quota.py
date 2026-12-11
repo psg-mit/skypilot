@@ -67,10 +67,11 @@ that no live cluster owns counts against the zone only.
 GCP counts an active request for as long as its TPU runs, so a borrowed
 request would not come back on its own. With ``reclaim_queued_resources``, a
 user within their share who finds the zone full gets the borrowed requests
-back: ``sky.policies.tpu_quota_reclaim`` tears down borrowers' pool workers
-and managed-job clusters, waiting requests before running ones, and SkyPilot
-relaunches each one into a launch that this policy parks until the zone has
-room. A plain ``sky launch`` cluster is never reclaimed.
+back: ``sky.policies.tpu_quota_reclaim`` tears down borrowers' clusters,
+waiting requests before running ones. A pool worker or a managed job's
+cluster is relaunched by SkyPilot into a launch that this policy parks until
+the zone has room; any other cluster is relaunched by its owner, and parked
+the same way.
 
 Usage is counted from the clusters of all users that are UP or INIT,
 including the clusters that the jobs and serve controllers launch (managed job
@@ -82,6 +83,10 @@ Compute Engine API count the same way.
 
 Gated requests are ``sky launch``, ``sky jobs launch`` and the worker and
 replica launches that the pool and serve controllers send to the API server.
+Queued-resource requests are gated where they are created: at ``sky launch``,
+at a pool worker or service replica launch, and at a jobs controller's launch
+of a job's cluster, which also gates a job that comes back after a reclaim
+or a preemption.
 A managed-job request targeting a pool needs no additional allocation and is
 not gated: its pool workers remain gated when they launch. This exemption uses
 the server's typed request receipt, not task metadata supplied by a client.
@@ -115,6 +120,7 @@ from sky.backends import backend_utils
 from sky.jobs import state as managed_job_state
 from sky.jobs.server import core as managed_jobs_core
 from sky.policies import tpu_quota_reclaim
+from sky.server import constants as server_constants
 from sky.server.requests import payloads
 from sky.server.requests import request_names
 from sky.server.requests import requests as api_requests
@@ -145,6 +151,15 @@ _GATED_REQUESTS = (
     request_names.AdminPolicyRequestName.JOBS_LAUNCH,
     request_names.AdminPolicyRequestName.SERVE_LAUNCH_REPLICA,
 )
+# Requests gated on queued resources: the launches that create a cluster and
+# so its requests, including a jobs controller's launch of a job's cluster,
+# which is how a reclaimed or preempted job comes back. A job's submission
+# creates no request of its own, so it is not among them.
+_QUEUED_GATED_REQUESTS = (
+    request_names.AdminPolicyRequestName.CLUSTER_LAUNCH,
+    request_names.AdminPolicyRequestName.JOBS_LAUNCH_CLUSTER,
+    request_names.AdminPolicyRequestName.SERVE_LAUNCH_REPLICA,
+)
 # Requests that define a pool or a service. Their workers are gated one by
 # one when the controller launches them, so only a worker that could never
 # fit is rejected here.
@@ -154,10 +169,15 @@ _WORKER_DEFINING_REQUESTS = (
 )
 # Names under which the gated requests are stored in the request database.
 # Worker and replica launches are stored as cluster launches.
+# The executor stores a request's name with the 'sky.' prefix
+# (`executor.prepare_request`), so a filter on the bare names matches none.
 _GATED_REQUEST_DB_NAMES = (
+    server_constants.REQUEST_NAME_PREFIX +
     request_names.RequestName.CLUSTER_LAUNCH.value,
+    server_constants.REQUEST_NAME_PREFIX +
     request_names.RequestName.JOBS_LAUNCH.value,
 )
+_CLUSTER_LAUNCH_DB_NAME = _GATED_REQUEST_DB_NAMES[0]
 # TPU families whose accelerator name counts TensorCores, two per chip.
 _CORE_COUNTED_FAMILIES = ('v2', 'v3', 'v4', 'v5p')
 _TPU_NAME_RE = re.compile(r'^tpu-([a-z0-9]+)-(\d+)$')
@@ -658,50 +678,108 @@ def _zone_queued_resources(zone: str) -> Tuple[int, Dict[str, List[str]]]:
     return count, owners
 
 
+# The TPU API answers 403 ("Location ... is not found or access is
+# unauthorized") or 404 for a zone the project cannot use. A launch there
+# fails at GCP whatever the quota says, so the zone is not gated.
+_ZONE_UNAVAILABLE_STATUSES = (403, 404)
+
+
+class ZoneUnavailableError(Exception):
+    """The TPU API refuses to list a zone's queued resources."""
+
+
+PENDING_STATE = 'PENDING'
+
+
+def _launching_in(record: Dict[str, Any], zone: str) -> bool:
+    """Whether a live cluster requests queued resources in the zone."""
+    if record.get('status') not in (status_lib.ClusterStatus.UP,
+                                    status_lib.ClusterStatus.INIT):
+        return False
+    launched = getattr(record.get('handle'), 'launched_resources', None)
+    args = getattr(launched, 'accelerator_args', None)
+    return (getattr(launched, 'zone', None) == zone and
+            isinstance(args, dict) and bool(args.get('gcp_queued_resource')))
+
+
+def _active_launch_clusters() -> Set[str]:
+    """Clusters with a launch request that is pending, running or waiting."""
+    statuses = [
+        api_requests.RequestStatus.PENDING,
+        api_requests.RequestStatus.RUNNING,
+        api_requests.RequestStatus.WAITING,
+    ]
+    return {
+        str(request.cluster_name)
+        for request in api_requests.get_request_tasks(
+            api_requests.RequestTaskFilter(
+                status=statuses,
+                include_request_names=[_CLUSTER_LAUNCH_DB_NAME]))
+        if request.cluster_name
+    }
+
+
 def queued_snapshot(
-        zone: str
+    zone: str,
+    exclude_cluster: Optional[str] = None
 ) -> Tuple[int, Dict[str, int], List[tpu_quota_reclaim.Holding]]:
     """The queued-resource requests in a zone: in total, per user, and per
     live cluster that owns some.
 
-    GCP's list of the zone's requests, plus the requests of admitted launches
-    whose cluster has none listed yet. A listed request counts against the
-    user of the live cluster that owns it; one that no live cluster owns
-    counts in the total only. A failure to list parks the request, since
-    admitting it blind could exceed the zone's limit.
+    GCP's list of the zone's requests, plus those GCP does not list yet: a
+    live cluster's in the zone whose launch is active (one per node), and an
+    admitted launch's whose cluster is not visible yet. GCP lists a request a while after creating
+    it, and a launch waiting for TPU capacity is no longer RUNNING, so it
+    carries no reservation; its cluster is what still counts it. A listed
+    request counts against the user of the live cluster that owns it; one
+    that no live cluster owns counts in the total only. A failure to list
+    parks the request, since admitting it blind could exceed the zone's
+    limit.
     """
     try:
         count, owners = _zone_queued_resources(zone)
     except Exception as e:  # pylint: disable=broad-except
+        status = getattr(getattr(e, 'resp', None), 'status', None)
+        if status in _ZONE_UNAVAILABLE_STATUSES:
+            raise ZoneUnavailableError(
+                f'The TPU API refuses to list queued resources in {zone} '
+                f'(HTTP {status}): {common_utils.format_exception(e)}') from e
         raise paused_error(f'Failed to list the queued resources in {zone} '
                            'for the TPU quota: '
                            f'{common_utils.format_exception(e)}') from e
-    names_on_cloud: Dict[str, str] = {}
-    users_on_cloud: Dict[str, str] = {}
+    by_user: Dict[str, int] = {}
+    holdings: List[tpu_quota_reclaim.Holding] = []
+    visible: Set[str] = set()
+    launching = _active_launch_clusters()
     for record in _cluster_records():
+        cluster = str(record.get('name'))
+        visible.add(cluster)
         name_on_cloud = getattr(record.get('handle'), 'cluster_name_on_cloud',
                                 None)
         if not isinstance(name_on_cloud, str):
             continue
-        names_on_cloud[str(record.get('name'))] = name_on_cloud
-        users_on_cloud[name_on_cloud] = str(record.get('user_name') or '')
-    clusters_on_cloud = {v: k for k, v in names_on_cloud.items()}
-    by_user: Dict[str, int] = {}
-    holdings: List[tpu_quota_reclaim.Holding] = []
-    for name_on_cloud, states in owners.items():
-        user = users_on_cloud.get(name_on_cloud)
-        if user is not None:
-            by_user[user] = by_user.get(user, 0) + len(states)
-            holdings.append(
-                tpu_quota_reclaim.Holding(user,
-                                          clusters_on_cloud[name_on_cloud],
-                                          name_on_cloud, states))
+        user = str(record.get('user_name') or '')
+        if name_on_cloud in owners:
+            states = owners[name_on_cloud]
+        elif (_launching_in(record, zone) and cluster in launching and
+              cluster != exclude_cluster):
+            # Only a cluster whose launch is still active: a record left in
+            # INIT by a failed or abandoned launch holds no request. The
+            # launch being admitted is not counted twice: its own cluster's
+            # record is the request it is asking for.
+            states = [PENDING_STATE] * int(record.get('num_nodes') or 1)
+            count += len(states)
+        else:
+            continue
+        by_user[user] = by_user.get(user, 0) + len(states)
+        holdings.append(
+            tpu_quota_reclaim.Holding(user, cluster, name_on_cloud, states))
     for reservation in admitted_reservations():
         queued = reservation.get('queued')
         if not queued or queued.get('zone') != zone:
             continue
-        name_on_cloud = names_on_cloud.get(str(reservation.get('cluster')))
-        if name_on_cloud is not None and name_on_cloud in owners:
+        if str(reservation.get('cluster')) in visible:
+            # The cluster's requests are counted above, listed or not.
             continue
         amount = int(queued.get('count', 0))
         user = str(reservation.get('user') or '')
@@ -745,6 +823,11 @@ class TPUQuotaPolicy(admin_policy.AdminPolicy):
     See the module docstring for the quota file format and the semantics.
     """
 
+    # Pool workers and jobs' clusters are launched by the controllers, whose
+    # requests carry a config without 'admin_policy'; they are gated only if
+    # the API server applies this policy to them from its own config.
+    applies_to_controller_launches = True
+
     @classmethod
     def validate_and_mutate(
         cls, user_request: admin_policy.UserRequest
@@ -757,16 +840,22 @@ class TPUQuotaPolicy(admin_policy.AdminPolicy):
         if _is_pool_job_request(user_request):
             return passthrough
         gated = user_request.request_name in _GATED_REQUESTS
+        queued_gated = user_request.request_name in _QUEUED_GATED_REQUESTS
         defines_workers = (user_request.request_name
                            in _WORKER_DEFINING_REQUESTS)
-        if not gated and not defines_workers:
+        if not gated and not queued_gated and not defines_workers:
             return passthrough
         quota = load_quota()
         if quota is None:
             return passthrough
-        demand = quota.fold(task_demand(user_request.task, quota.unit))
+        demand: Usage = {}
+        if gated or defines_workers:
+            # A job's cluster launch is not gated on TPU shares: the job's
+            # submission was, and the job keeps counting until its cluster
+            # is visible, so gating its cluster too would count it twice.
+            demand = quota.fold(task_demand(user_request.task, quota.unit))
         queued = None
-        if gated and quota.governs_queued_resources:
+        if queued_gated and quota.governs_queued_resources:
             try:
                 queued = task_queued_demand(user_request.task)
             except Exception as e:  # pylint: disable=broad-except
@@ -833,11 +922,11 @@ class TPUQuotaPolicy(admin_policy.AdminPolicy):
                 logger.info(f'User {user} borrows {amount} {family} '
                             f'{quota.unit}: {mine} + {amount} > share {limit}, '
                             f'pool {used} + {amount} <= {pool}.')
-        queued_reservation = cls._admit_queued(user, user_request.user.id,
-                                               quota, queued)
         cluster_name = None
         if user_request.request_options is not None:
             cluster_name = user_request.request_options.cluster_name
+        queued_reservation = cls._admit_queued(user, user_request.user.id,
+                                               quota, queued, cluster_name)
         if queued_reservation is None:
             _record_admission(user, quota.unit, demand, cluster_name,
                               user_request.task.name)
@@ -847,8 +936,12 @@ class TPUQuotaPolicy(admin_policy.AdminPolicy):
 
     @classmethod
     def _admit_queued(
-            cls, user: str, user_id: str, quota: Quota,
-            queued: Optional[QueuedDemand]) -> Optional[Dict[str, Any]]:
+            cls,
+            user: str,
+            user_id: str,
+            quota: Quota,
+            queued: Optional[QueuedDemand],
+            cluster_name: Optional[str] = None) -> Optional[Dict[str, Any]]:
         """Parks the request unless a candidate zone has room for its queued
         resources; returns the reservation to record, which names the zone
         only when there is a single candidate.
@@ -871,7 +964,19 @@ class TPUQuotaPolicy(admin_policy.AdminPolicy):
         for zone in zones:
             limit = quota.queued_limit(zone)
             share = quota.queued_user_limit(user, zone)
-            used, by_user, holdings = queued_snapshot(zone)
+            try:
+                used, by_user, holdings = queued_snapshot(zone, cluster_name)
+            except ZoneUnavailableError as e:
+                # Not gated: the launch fails at GCP with its own error
+                # rather than waiting on a zone it cannot use.
+                logger.warning(f'Not gating queued resources in {zone}: {e}')
+                return None
+            if any(h.cluster == cluster_name and h.states[0] != PENDING_STATE
+                   for h in holdings):
+                # The cluster already holds its requests in the zone, as
+                # when a launch reuses a cluster that is up: it asks for
+                # none.
+                return None
             mine = by_user.get(user, 0)
             over_share = share is not None and mine + count > share
             family = f'queued:{zone}'
