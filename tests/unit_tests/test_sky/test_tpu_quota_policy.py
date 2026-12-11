@@ -1502,3 +1502,47 @@ def test_launching_cluster_counts_before_gcp_lists_it(usage):
         'c1-abcd': _waiting(2)
     })
     assert tpu_quota.queued_snapshot('us-central2-b')[:2] == (7, {'carol': 2})
+
+
+def _launching(name, user, zone='us-central2-b'):
+    record = _owned(name, user, f'{name}-abcd')
+    record['status'] = status_lib.ClusterStatus.INIT
+    record['handle'].launched_resources.zone = zone
+    record['handle'].launched_resources.accelerator_args = {
+        'gcp_queued_resource': True
+    }
+    return record
+
+
+def test_relaunch_does_not_count_its_own_cluster(quota_file, usage):
+    quota_file(_PER_USER_QUEUED_LIMITS)
+    # alice's job cluster lost its request (a reclaim or a preemption) and
+    # its record is back in INIT while the controller relaunches it.
+    usage['clusters'] = [_launching('j1', 'alice')]
+    usage['queued']['us-central2-b'] = (9, {'other': _waiting(9)})
+    _apply(
+        _queued_request('alice',
+                        _queued_task(zone='us-central2-b'),
+                        cluster_name='j1'))
+    assert usage['admitted'][-1]['queued'] == {
+        'zone': 'us-central2-b',
+        'count': 1
+    }
+    # Another launch still counts j1's pending request.
+    with pytest.raises(exceptions.ExecutionPausedError, match='zone at 10/10'):
+        _apply(
+            _queued_request('bob',
+                            _queued_task(zone='us-central2-b'),
+                            cluster_name='b1'))
+
+
+def test_launch_on_cluster_holding_requests_is_not_gated(quota_file, usage):
+    quota_file(_PER_USER_QUEUED_LIMITS)
+    usage['clusters'] = [_owned('w1', 'bob', 'w1-abcd')]
+    usage['queued']['us-central2-b'] = (10, {'w1-abcd': ['ACTIVE']})
+    # `sky launch` on bob's cluster that is up: no new request.
+    _apply(
+        _queued_request('bob',
+                        _queued_task(zone='us-central2-b'),
+                        cluster_name='w1'))
+    assert 'queued' not in usage['admitted'][-1]

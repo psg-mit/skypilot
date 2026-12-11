@@ -697,7 +697,8 @@ def _launching_in(record: Dict[str, Any], zone: str) -> bool:
 
 
 def queued_snapshot(
-        zone: str
+    zone: str,
+    launching: Optional[str] = None
 ) -> Tuple[int, Dict[str, int], List[tpu_quota_reclaim.Holding]]:
     """The queued-resource requests in a zone: in total, per user, and per
     live cluster that owns some.
@@ -736,7 +737,9 @@ def queued_snapshot(
         user = str(record.get('user_name') or '')
         if name_on_cloud in owners:
             states = owners[name_on_cloud]
-        elif _launching_in(record, zone):
+        elif _launching_in(record, zone) and cluster != launching:
+            # The launch being admitted is not counted twice: its own
+            # cluster's record is the request it is asking for.
             states = [PENDING_STATE] * int(record.get('num_nodes') or 1)
             count += len(states)
         else:
@@ -892,11 +895,11 @@ class TPUQuotaPolicy(admin_policy.AdminPolicy):
                 logger.info(f'User {user} borrows {amount} {family} '
                             f'{quota.unit}: {mine} + {amount} > share {limit}, '
                             f'pool {used} + {amount} <= {pool}.')
-        queued_reservation = cls._admit_queued(user, user_request.user.id,
-                                               quota, queued)
         cluster_name = None
         if user_request.request_options is not None:
             cluster_name = user_request.request_options.cluster_name
+        queued_reservation = cls._admit_queued(user, user_request.user.id,
+                                               quota, queued, cluster_name)
         if queued_reservation is None:
             _record_admission(user, quota.unit, demand, cluster_name,
                               user_request.task.name)
@@ -906,8 +909,12 @@ class TPUQuotaPolicy(admin_policy.AdminPolicy):
 
     @classmethod
     def _admit_queued(
-            cls, user: str, user_id: str, quota: Quota,
-            queued: Optional[QueuedDemand]) -> Optional[Dict[str, Any]]:
+            cls,
+            user: str,
+            user_id: str,
+            quota: Quota,
+            queued: Optional[QueuedDemand],
+            cluster_name: Optional[str] = None) -> Optional[Dict[str, Any]]:
         """Parks the request unless a candidate zone has room for its queued
         resources; returns the reservation to record, which names the zone
         only when there is a single candidate.
@@ -931,11 +938,17 @@ class TPUQuotaPolicy(admin_policy.AdminPolicy):
             limit = quota.queued_limit(zone)
             share = quota.queued_user_limit(user, zone)
             try:
-                used, by_user, holdings = queued_snapshot(zone)
+                used, by_user, holdings = queued_snapshot(zone, cluster_name)
             except ZoneUnavailableError as e:
                 # Not gated: the launch fails at GCP with its own error
                 # rather than waiting on a zone it cannot use.
                 logger.warning(f'Not gating queued resources in {zone}: {e}')
+                return None
+            if any(h.cluster == cluster_name and h.states[0] != PENDING_STATE
+                   for h in holdings):
+                # The cluster already holds its requests in the zone, as
+                # when a launch reuses a cluster that is up: it asks for
+                # none.
                 return None
             mine = by_user.get(user, 0)
             over_share = share is not None and mine + count > share
