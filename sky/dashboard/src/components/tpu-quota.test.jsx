@@ -1,0 +1,159 @@
+// The page reads the report and the caller's role through the connector, so
+// the connector is where a fixed report and role go in. CodeMirror does not
+// render under jsdom, so the editor is a textarea with the same props.
+jest.mock('@/data/connectors/tpu-quota', () => ({
+  __esModule: true,
+  getTpuQuota: jest.fn(),
+  isAdminUser: jest.fn(),
+  updateTpuQuota: jest.fn(),
+}));
+jest.mock('@/components/ui/yaml-editor', () => ({
+  __esModule: true,
+  YamlEditor: ({ value, onChange, disabled }) => (
+    <textarea
+      aria-label="quota file"
+      value={value}
+      disabled={disabled}
+      onChange={(e) => onChange(e.target.value)}
+    />
+  ),
+}));
+
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import {
+  getTpuQuota,
+  isAdminUser,
+  updateTpuQuota,
+} from '@/data/connectors/tpu-quota';
+import { TpuQuota, describeKey, usageFraction } from '@/components/tpu-quota';
+
+const FILE = 'unit: chips\npool:\n  v4-spot: 128\n';
+
+const report = (overrides = {}) => ({
+  path: '/home/skypilot/.sky/tpu_quota.yaml',
+  content: FILE,
+  sha256: 'abc',
+  error: null,
+  unit: 'chips',
+  pool: [
+    {
+      key: 'v4-spot',
+      pool: 128,
+      used: 96,
+      default_share: 32,
+      users: { alice: 64, bob: 32 },
+    },
+  ],
+  per_user: { default: { 'v4-spot': 32 }, alice: { 'v4-spot': 64 } },
+  usage_by_user: {},
+  usage_error: null,
+  queued_resources: [
+    { zone: 'us-central2-b', limit: 50, used: 50, error: null },
+  ],
+  gcp: {
+    rows: [
+      {
+        service: 'tpu.googleapis.com',
+        metric: 'tpu-v4s-pod-preemptible',
+        display_name: 'Preemptible TPU-V4 pod cores',
+        scope: 'us-central2-b',
+        limit: 256,
+        default_limit: null,
+      },
+    ],
+    errors: ['compute.googleapis.com: permission denied'],
+  },
+  ...overrides,
+});
+
+beforeEach(() => {
+  jest.clearAllMocks();
+});
+
+test('describeKey splits the tier off a pool key', () => {
+  expect(describeKey('v4-spot')).toEqual({ family: 'v4', tier: 'spot' });
+  expect(describeKey('v5p')).toEqual({ family: 'v5p', tier: 'on-demand' });
+});
+
+test('usageFraction clamps and handles unknowns', () => {
+  expect(usageFraction(64, 128)).toBe(0.5);
+  expect(usageFraction(200, 128)).toBe(1);
+  expect(usageFraction(null, 128)).toBeNull();
+  expect(usageFraction(4, null)).toBeNull();
+});
+
+test('shows the quota, zones and GCP limits read-only for a non-admin', async () => {
+  getTpuQuota.mockResolvedValue(report());
+  isAdminUser.mockResolvedValue(false);
+  render(<TpuQuota />);
+  await waitFor(() =>
+    expect(screen.getByText('alice: 64, bob: 32')).toBeTruthy()
+  );
+  expect(screen.getByText('96 / 128 chips')).toBeTruthy();
+  expect(
+    screen.getByText('us-central2-b', { selector: 'td.font-mono' })
+  ).toBeTruthy();
+  expect(screen.getByText('50 / 50')).toBeTruthy();
+  expect(screen.getByText('Preemptible TPU-V4 pod cores')).toBeTruthy();
+  expect(
+    screen.getByText('compute.googleapis.com: permission denied')
+  ).toBeTruthy();
+  expect(screen.getByLabelText('quota file').disabled).toBe(true);
+  expect(screen.getByText('Only admins can edit the quota.')).toBeTruthy();
+  expect(screen.queryByText('Save')).toBeNull();
+});
+
+test('an admin saves an edit with the hash of the loaded file', async () => {
+  getTpuQuota.mockResolvedValue(report());
+  isAdminUser.mockResolvedValue(true);
+  const edited = 'unit: chips\npool:\n  v4-spot: 96\n';
+  updateTpuQuota.mockResolvedValue(report({ content: edited, sha256: 'def' }));
+  render(<TpuQuota />);
+  const editor = await screen.findByLabelText('quota file');
+  expect(editor.disabled).toBe(false);
+  fireEvent.change(editor, { target: { value: edited } });
+  fireEvent.click(screen.getByText('Save'));
+  await waitFor(() =>
+    expect(updateTpuQuota).toHaveBeenCalledWith(edited, 'abc')
+  );
+  await waitFor(() =>
+    expect(
+      screen.getByText('Saved. The policy applies it to the next launch.')
+    ).toBeTruthy()
+  );
+});
+
+test('a rejected save keeps the edit and shows the error', async () => {
+  getTpuQuota.mockResolvedValue(report());
+  isAdminUser.mockResolvedValue(true);
+  updateTpuQuota.mockRejectedValue(
+    new Error('The quota file changed since it was loaded.')
+  );
+  render(<TpuQuota />);
+  const editor = await screen.findByLabelText('quota file');
+  fireEvent.change(editor, { target: { value: 'pool: {v4: 1}\n' } });
+  fireEvent.click(screen.getByText('Save'));
+  await waitFor(() =>
+    expect(
+      screen.getByText(/The quota file changed since it was loaded/)
+    ).toBeTruthy()
+  );
+  expect(screen.getByLabelText('quota file').value).toBe('pool: {v4: 1}\n');
+});
+
+test('a missing file shows the policy note', async () => {
+  getTpuQuota.mockResolvedValue(
+    report({
+      content: null,
+      sha256: null,
+      pool: [],
+      error: 'tpu_quota.yaml does not exist; the policy admits every launch.',
+    })
+  );
+  isAdminUser.mockResolvedValue(false);
+  render(<TpuQuota />);
+  await waitFor(() =>
+    expect(screen.getByText(/the policy admits every launch/)).toBeTruthy()
+  );
+  expect(screen.getByText('No pool limits are set.')).toBeTruthy();
+});

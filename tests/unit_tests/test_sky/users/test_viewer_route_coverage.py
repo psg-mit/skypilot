@@ -108,6 +108,8 @@ _KNOWN_VIEWER_DENIED: set = {
     ('/workspaces/batch_remove_users', 'POST'),
     ('/workspaces/config', 'GET'),  # full admin config -> tokens, etc.
     ('/workspaces/config', 'POST'),
+    # --- TPU quota writes ---
+    ('/tpu_quota/update', 'POST'),
     # --- Recipes writes ---
     ('/recipes/create', 'POST'),
     ('/recipes/update', 'POST'),

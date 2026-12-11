@@ -1,0 +1,315 @@
+"""The TPU quota as the dashboard shows and edits it.
+
+``quota_report`` reads the quota file of ``sky.policies.tpu_quota``, the usage
+that the policy counts against it, the queued-resource requests of each named
+zone, and the GCP quota limits for TPUs from the Service Usage API.
+``update_quota_file`` validates an edited file and replaces the old one.
+"""
+import hashlib
+import os
+import tempfile
+from typing import Any, Dict, List, Optional, Set
+
+import filelock
+
+from sky import sky_logging
+from sky.policies import tpu_quota
+from sky.utils import common_utils
+from sky.utils import yaml_utils
+
+logger = sky_logging.init_logger(__name__)
+
+QUOTA_FILE_KEYS = ('unit', 'pool', 'per_user', 'queued_resources')
+# The services whose quotas govern TPUs: the TPU API (TPU VMs and queued
+# resources) and Compute Engine (TPU slices of the Compute Engine API).
+GCP_QUOTA_SERVICES = ('tpu.googleapis.com', 'compute.googleapis.com')
+_LOCK_TIMEOUT_SECONDS = 10
+
+
+def _sha256(content: Optional[str]) -> Optional[str]:
+    if content is None:
+        return None
+    return hashlib.sha256(content.encode('utf-8')).hexdigest()
+
+
+def _read_quota_file(path: str) -> Optional[str]:
+    if not os.path.exists(path):
+        return None
+    with open(path, 'r', encoding='utf-8') as f:
+        return f.read()
+
+
+def parse_quota(content: str) -> tpu_quota.Quota:
+    """Parses and validates the text of a quota file.
+
+    Raises:
+        ValueError: the text is not a valid quota file.
+    """
+    try:
+        config = yaml_utils.safe_load(content)
+    except Exception as e:  # pylint: disable=broad-except
+        raise ValueError(f'The quota file is not valid YAML: {e}') from e
+    if config is None:
+        config = {}
+    if not isinstance(config, dict):
+        raise ValueError('The quota file must be a mapping.')
+    unknown = sorted(set(config) - set(QUOTA_FILE_KEYS))
+    if unknown:
+        raise ValueError(f'Unknown keys in the quota file: {unknown}. '
+                         f'Expected only {list(QUOTA_FILE_KEYS)}.')
+    for section in ('pool', 'per_user', 'queued_resources'):
+        value = config.get(section)
+        if value is not None and not isinstance(value, dict):
+            raise ValueError(f'`{section}` must be a mapping.')
+    for user, limits in (config.get('per_user') or {}).items():
+        if limits is not None and not isinstance(limits, dict):
+            raise ValueError(f'`per_user.{user}` must be a mapping.')
+    try:
+        quota = tpu_quota.Quota.from_dict(config)
+    except (TypeError, ValueError) as e:
+        raise ValueError(f'Invalid quota file: {e}') from e
+    for key, value in quota.pool.items():
+        if value < 0:
+            raise ValueError(f'`pool.{key}` is negative: {value}.')
+    for user, limits in quota.per_user.items():
+        for key, value in limits.items():
+            if key not in quota.pool:
+                raise ValueError(f'`per_user.{user}.{key}` limits a key that '
+                                 '`pool` does not have.')
+            if value < 0:
+                raise ValueError(f'`per_user.{user}.{key}` is negative: '
+                                 f'{value}.')
+    for zone, value in quota.queued_resources.items():
+        if value < 0:
+            raise ValueError(f'`queued_resources.{zone}` is negative: '
+                             f'{value}.')
+    return quota
+
+
+def _pool_rows(quota: tpu_quota.Quota) -> Dict[str, Any]:
+    """The limit and usage of each pool key, in total and per user."""
+    by_user, total = tpu_quota.current_usage(quota.unit)
+    by_user = {
+        user: quota.fold(usage)
+        for user, usage in by_user.items()
+        if quota.fold(usage)
+    }
+    total = quota.fold(total)
+    default = quota.per_user.get('default', {})
+    rows = []
+    for key in sorted(quota.pool):
+        rows.append({
+            'key': key,
+            'pool': quota.pool[key],
+            'used': total.get(key, 0),
+            'default_share': default.get(key),
+            'users': {
+                user: usage[key]
+                for user, usage in sorted(by_user.items())
+                if usage.get(key)
+            },
+        })
+    return {'rows': rows, 'by_user': by_user}
+
+
+def _queued_zones(quota: tpu_quota.Quota) -> List[str]:
+    """The zones the report lists: every zone the quota file names, and the
+    zone of every live cluster that requested a queued resource."""
+    zones: Set[str] = {
+        zone for zone in quota.queued_resources
+        if zone != tpu_quota.DEFAULT_ZONE_KEY
+    }
+    for record in tpu_quota._cluster_records():  # pylint: disable=protected-access
+        launched = getattr(record.get('handle'), 'launched_resources', None)
+        zone = getattr(launched, 'zone', None)
+        args = getattr(launched, 'accelerator_args', None)
+        if (isinstance(zone, str) and isinstance(args, dict) and
+                args.get('gcp_queued_resource')):
+            zones.add(zone)
+    return sorted(zones)
+
+
+def _queued_rows(quota: tpu_quota.Quota) -> List[Dict[str, Any]]:
+    rows = []
+    for zone in _queued_zones(quota):
+        row: Dict[str, Any] = {
+            'zone': zone,
+            'limit': quota.queued_limit(zone),
+            'used': None,
+            'error': None,
+        }
+        try:
+            row['used'] = tpu_quota.queued_usage(zone)
+        except Exception as e:  # pylint: disable=broad-except
+            row['error'] = common_utils.format_exception(e)
+        rows.append(row)
+    return rows
+
+
+def _scope(unit: str, dimensions: Dict[str, str]) -> str:
+    """Where a quota bucket applies, e.g. 'us-central2-b' or 'each zone'."""
+    if dimensions:
+        return ', '.join(dimensions[k] for k in sorted(dimensions))
+    for dimension in ('zone', 'region'):
+        if '{' + dimension + '}' in unit:
+            return f'each {dimension}'
+    return 'project'
+
+
+def _is_tpu_metric(service: str, metric: Dict[str, Any]) -> bool:
+    name = metric.get('metric', '').lower()
+    if service == 'tpu.googleapis.com':
+        # The per-minute API request rates are not capacity.
+        return '/qps/' not in name
+    return 'tpu' in name
+
+
+def _gcp_metrics(service: str) -> List[Dict[str, Any]]:
+    """The consumer quota metrics of a service, from the Service Usage API."""
+    # pylint: disable=import-outside-toplevel
+    from sky.adaptors import gcp
+    from sky.clouds import gcp as gcp_cloud
+    project_id = gcp_cloud.GCP.get_project_id()
+    metrics = gcp.build(
+        'serviceusage', 'v1beta1', credentials=None,
+        cache_discovery=False).services().consumerQuotaMetrics()
+    request = metrics.list(parent=f'projects/{project_id}/services/{service}',
+                           view='BASIC')
+    result: List[Dict[str, Any]] = []
+    while request is not None:
+        response = request.execute(num_retries=2)
+        result.extend(response.get('metrics', []))
+        request = metrics.list_next(request, response)
+    return result
+
+
+def gcp_tpu_quotas() -> Dict[str, Any]:
+    """The GCP quota limits for TPUs, one row per bucket that sets a limit.
+
+    Buckets with no limit (-1) or a zero limit are left out. A service that
+    cannot be read is reported in ``errors`` and leaves the others intact.
+    """
+    rows: List[Dict[str, Any]] = []
+    errors: List[str] = []
+    for service in GCP_QUOTA_SERVICES:
+        try:
+            metrics = _gcp_metrics(service)
+        except Exception as e:  # pylint: disable=broad-except
+            errors.append(f'{service}: {common_utils.format_exception(e)}')
+            continue
+        for metric in metrics:
+            if not _is_tpu_metric(service, metric):
+                continue
+            for limit in metric.get('consumerQuotaLimits', []):
+                unit = limit.get('unit', '')
+                for bucket in limit.get('quotaBuckets', []):
+                    value = bucket.get('effectiveLimit')
+                    if value is None or int(value) <= 0:
+                        continue
+                    dimensions = bucket.get('dimensions') or {}
+                    rows.append({
+                        'service': service,
+                        'metric': metric.get('metric', '').split('/')[-1],
+                        'display_name': metric.get('displayName'),
+                        'scope': _scope(unit, dimensions),
+                        'limit': int(value),
+                        'default_limit': (int(bucket['defaultLimit']) if
+                                          'defaultLimit' in bucket else None),
+                    })
+    rows.sort(key=lambda r: (r['service'], r['metric'], r['scope']))
+    return {'rows': rows, 'errors': errors}
+
+
+def quota_report() -> Dict[str, Any]:
+    """Everything the dashboard's quota page shows.
+
+    A part that fails to load carries its error in the report rather than
+    failing the whole request, so a GCP permission problem still leaves the
+    SkyPilot quota visible.
+    """
+    path = tpu_quota.quota_file_path()
+    content = _read_quota_file(path)
+    report: Dict[str, Any] = {
+        'path': path,
+        'content': content,
+        'sha256': _sha256(content),
+        'error': None,
+        'unit': None,
+        'pool': [],
+        'per_user': {},
+        'usage_by_user': {},
+        'usage_error': None,
+        'queued_resources': [],
+        'gcp': gcp_tpu_quotas(),
+    }
+    if content is None:
+        report['error'] = (f'{path} does not exist; the policy admits every '
+                           'launch.')
+        return report
+    try:
+        quota = parse_quota(content)
+    except ValueError as e:
+        report['error'] = (f'{e} The policy admits every launch until the file '
+                           'is valid.')
+        return report
+    report['unit'] = quota.unit
+    report['per_user'] = quota.per_user
+    try:
+        pool = _pool_rows(quota)
+        report['pool'] = pool['rows']
+        report['usage_by_user'] = pool['by_user']
+    except Exception as e:  # pylint: disable=broad-except
+        report['usage_error'] = common_utils.format_exception(e)
+        report['pool'] = [{
+            'key': key,
+            'pool': value,
+            'used': None,
+            'default_share': quota.per_user.get('default', {}).get(key),
+            'users': {},
+        } for key, value in sorted(quota.pool.items())]
+    report['queued_resources'] = _queued_rows(quota)
+    return report
+
+
+def update_quota_file(content: str,
+                      expected_sha256: Optional[str] = None) -> Dict[str, Any]:
+    """Validates ``content`` and makes it the quota file.
+
+    ``expected_sha256`` is the hash of the file the editor loaded; the update
+    is refused if the file has changed since, so two editors cannot overwrite
+    each other. The previous file is kept next to it with a ``.bak`` suffix.
+    The policy rereads the file on every request, so the change applies to
+    the next launch without a restart.
+
+    Raises:
+        ValueError: ``content`` is not a valid quota file, or the file changed
+            since it was loaded.
+    """
+    parse_quota(content)
+    path = tpu_quota.quota_file_path()
+    directory = os.path.dirname(path) or '.'
+    os.makedirs(directory, exist_ok=True)
+    with filelock.FileLock(f'{path}.lock', timeout=_LOCK_TIMEOUT_SECONDS):
+        current = _read_quota_file(path)
+        if (expected_sha256 is not None and
+                _sha256(current) != expected_sha256):
+            raise ValueError('The quota file changed since it was loaded. '
+                             'Reload it and apply the edit again.')
+        if current is not None:
+            with open(f'{path}.bak', 'w', encoding='utf-8') as f:
+                f.write(current)
+        fd, tmp_path = tempfile.mkstemp(dir=directory,
+                                        prefix='.tpu_quota.',
+                                        suffix='.yaml')
+        try:
+            with os.fdopen(fd, 'w', encoding='utf-8') as f:
+                f.write(content)
+            if current is not None:
+                os.chmod(tmp_path, os.stat(path).st_mode & 0o777)
+            os.replace(tmp_path, path)
+        except BaseException:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+            raise
+    logger.info(f'Updated the TPU quota file {path}.')
+    return quota_report()
