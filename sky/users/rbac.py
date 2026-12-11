@@ -16,6 +16,9 @@ _DEFAULT_USER_BLOCKLIST = [{
     'path': '/workspaces/config',
     'method': 'POST'
 }, {
+    'path': '/tpu_quota/update',
+    'method': 'POST'
+}, {
     'path': '/workspaces/update',
     'method': 'POST'
 }, {
@@ -75,6 +78,11 @@ _DEFAULT_VIEWER_ALLOWLIST = [
     },
     {
         'path': '/auth/authorize',
+        'method': 'GET'
+    },
+    # --- TPU quota read ---
+    {
+        'path': '/tpu_quota',
         'method': 'GET'
     },
     # --- Cluster reads ---
