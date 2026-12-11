@@ -120,6 +120,7 @@ from sky.backends import backend_utils
 from sky.jobs import state as managed_job_state
 from sky.jobs.server import core as managed_jobs_core
 from sky.policies import tpu_quota_reclaim
+from sky.server import constants as server_constants
 from sky.server.requests import payloads
 from sky.server.requests import request_names
 from sky.server.requests import requests as api_requests
@@ -168,10 +169,15 @@ _WORKER_DEFINING_REQUESTS = (
 )
 # Names under which the gated requests are stored in the request database.
 # Worker and replica launches are stored as cluster launches.
+# The executor stores a request's name with the 'sky.' prefix
+# (`executor.prepare_request`), so a filter on the bare names matches none.
 _GATED_REQUEST_DB_NAMES = (
+    server_constants.REQUEST_NAME_PREFIX +
     request_names.RequestName.CLUSTER_LAUNCH.value,
+    server_constants.REQUEST_NAME_PREFIX +
     request_names.RequestName.JOBS_LAUNCH.value,
 )
+_CLUSTER_LAUNCH_DB_NAME = _GATED_REQUEST_DB_NAMES[0]
 # TPU families whose accelerator name counts TensorCores, two per chip.
 _CORE_COUNTED_FAMILIES = ('v2', 'v3', 'v4', 'v5p')
 _TPU_NAME_RE = re.compile(r'^tpu-([a-z0-9]+)-(\d+)$')
@@ -696,16 +702,33 @@ def _launching_in(record: Dict[str, Any], zone: str) -> bool:
             isinstance(args, dict) and bool(args.get('gcp_queued_resource')))
 
 
+def _active_launch_clusters() -> Set[str]:
+    """Clusters with a launch request that is pending, running or waiting."""
+    statuses = [
+        api_requests.RequestStatus.PENDING,
+        api_requests.RequestStatus.RUNNING,
+        api_requests.RequestStatus.WAITING,
+    ]
+    return {
+        str(request.cluster_name)
+        for request in api_requests.get_request_tasks(
+            api_requests.RequestTaskFilter(
+                status=statuses,
+                include_request_names=[_CLUSTER_LAUNCH_DB_NAME]))
+        if request.cluster_name
+    }
+
+
 def queued_snapshot(
     zone: str,
-    launching: Optional[str] = None
+    exclude_cluster: Optional[str] = None
 ) -> Tuple[int, Dict[str, int], List[tpu_quota_reclaim.Holding]]:
     """The queued-resource requests in a zone: in total, per user, and per
     live cluster that owns some.
 
     GCP's list of the zone's requests, plus those GCP does not list yet: a
-    live cluster's in the zone (one per node), and an admitted launch's whose
-    cluster is not visible yet. GCP lists a request a while after creating
+    live cluster's in the zone whose launch is active (one per node), and an
+    admitted launch's whose cluster is not visible yet. GCP lists a request a while after creating
     it, and a launch waiting for TPU capacity is no longer RUNNING, so it
     carries no reservation; its cluster is what still counts it. A listed
     request counts against the user of the live cluster that owns it; one
@@ -727,6 +750,7 @@ def queued_snapshot(
     by_user: Dict[str, int] = {}
     holdings: List[tpu_quota_reclaim.Holding] = []
     visible: Set[str] = set()
+    launching = _active_launch_clusters()
     for record in _cluster_records():
         cluster = str(record.get('name'))
         visible.add(cluster)
@@ -737,9 +761,12 @@ def queued_snapshot(
         user = str(record.get('user_name') or '')
         if name_on_cloud in owners:
             states = owners[name_on_cloud]
-        elif _launching_in(record, zone) and cluster != launching:
-            # The launch being admitted is not counted twice: its own
-            # cluster's record is the request it is asking for.
+        elif (_launching_in(record, zone) and cluster in launching and
+              cluster != exclude_cluster):
+            # Only a cluster whose launch is still active: a record left in
+            # INIT by a failed or abandoned launch holds no request. The
+            # launch being admitted is not counted twice: its own cluster's
+            # record is the request it is asking for.
             states = [PENDING_STATE] * int(record.get('num_nodes') or 1)
             count += len(states)
         else:

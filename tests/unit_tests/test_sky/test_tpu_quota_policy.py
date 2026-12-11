@@ -162,6 +162,12 @@ def usage(monkeypatch):
     monkeypatch.setattr(tpu_quota, '_running_requests',
                         lambda: state['running'])
     monkeypatch.setattr(tpu_quota, '_admission_lock', lambda: state['lock'])
+    # Clusters with an active launch request: by default every cluster.
+    state['launching'] = None
+    monkeypatch.setattr(
+        tpu_quota, '_active_launch_clusters',
+        lambda: set(str(c.get('name')) for c in state['clusters'])
+        if state['launching'] is None else state['launching'])
 
     def zone_queued_resources(zone):
         value = state['queued'].get(zone, (0, {}))
@@ -1546,3 +1552,22 @@ def test_launch_on_cluster_holding_requests_is_not_gated(quota_file, usage):
                         _queued_task(zone='us-central2-b'),
                         cluster_name='w1'))
     assert 'queued' not in usage['admitted'][-1]
+
+
+def test_stale_init_record_without_active_launch_is_not_counted(usage):
+    stale = _launching('j1', 'alice')
+    live = _launching('j2', 'alice')
+    usage['clusters'] = [stale, live]
+    usage['launching'] = {'j2'}
+    usage['queued']['us-central2-b'] = (3, {'other': _waiting(3)})
+    used, by_user, holdings = tpu_quota.queued_snapshot('us-central2-b')
+    assert (used, by_user) == (4, {'alice': 1})
+    assert [h.cluster for h in holdings] == ['j2']
+
+
+def test_request_db_names_match_what_the_executor_stores():
+    """The filters must use the stored names, which carry the 'sky.' prefix:
+    with the bare names, no parked or running request was ever found."""
+    assert tpu_quota._GATED_REQUEST_DB_NAMES == (
+        'sky.launch',  # pylint: disable=protected-access
+        'sky.jobs.launch')
