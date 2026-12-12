@@ -1143,6 +1143,32 @@ def _waiting_marker(family: str, over_share: bool) -> str:
     return f'[tpu-quota {family} {"over" if over_share else "under"}-share]'
 
 
+# The markers that open a parked request's reason, and the retry note the
+# executor appends to it (see ``executor._waiting_status_msg``).
+_LEADING_MARKERS_RE = re.compile(r'^(?:\[tpu-quota [^\]]*\]\s*)+')
+_RETRY_NOTE_RE = re.compile(r'\s*\((?:retrying in \d+s|waiting to resume)\)$')
+
+
+def quota_holds() -> Dict[str, str]:
+    """The launches this policy holds, as {cluster name: reason}.
+
+    A launch is held while its request is parked under a waiting marker: the
+    pool or the zone's queued-resource cap is full, or the user is over their
+    share while users within theirs wait. The held launch has not reached the
+    cloud. A request parked for the admission lock carries no marker and is
+    not a hold.
+    """
+    holds = {}
+    for request in _parked_requests():
+        status_msg = request.status_msg or ''
+        if (request.cluster_name is None or
+                _WAITING_MARKER_RE.match(status_msg) is None):
+            continue
+        reason = _LEADING_MARKERS_RE.sub('', status_msg)
+        holds[request.cluster_name] = _RETRY_NOTE_RE.sub('', reason)
+    return holds
+
+
 class TPUQuotaPolicy(admin_policy.AdminPolicy):
     """Parks TPU launches that exceed the user's share while the pool is full.
 

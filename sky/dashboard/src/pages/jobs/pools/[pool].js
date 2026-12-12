@@ -210,6 +210,13 @@ export default function PoolDetailPage() {
       (worker) => worker.status === 'READY'
     ).length;
     const targetWorkers = pool.target_num_replicas || 0;
+    // Workers whose launch the TPU quota policy holds.
+    const overQuotaWorkers = pool.replica_info.filter(
+      (worker) => worker.quota_hold
+    ).length;
+    if (overQuotaWorkers > 0) {
+      return `${readyWorkers} (target: ${targetWorkers}, ${overQuotaWorkers} over quota)`;
+    }
     return `${readyWorkers} (target: ${targetWorkers})`;
   };
 
@@ -787,8 +794,13 @@ export default function PoolDetailPage() {
                           })()}
                         </TableCell>
                         <TableCell>
-                          <StatusBadge status={worker.status} />
-                          {worker.status_detail && (
+                          <StatusBadge
+                            status={
+                              worker.quota_hold ? 'OVER_QUOTA' : worker.status
+                            }
+                            statusTooltip={worker.quota_hold}
+                          />
+                          {!worker.quota_hold && worker.status_detail && (
                             <div className="text-xs text-gray-500 mt-1">
                               {worker.status_detail}
                             </div>

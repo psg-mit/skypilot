@@ -134,6 +134,32 @@ class TestToInfoDictStatusDetail:
         assert result['status'] == serve_state.ReplicaStatus.READY
         assert 'status_detail' not in result
 
+    def test_quota_hold_replaces_launch_progress(self):
+        info = _make_replica_info()
+        info.status_property.sky_launch_status = (
+            common_utils.ProcessStatus.RUNNING)
+        result = info.to_info_dict(
+            with_handle=False,
+            with_url=False,
+            cluster_record=None,
+            launch_progress='Launching (waiting for queue admission)',
+            quota_hold='zone at 50/50.')
+        assert result['status'] == serve_state.ReplicaStatus.PROVISIONING
+        assert result['quota_hold'] == 'zone at 50/50.'
+        assert result['status_detail'] == 'over quota'
+
+    def test_ready_replica_ignores_quota_hold(self):
+        info = _make_replica_info()
+        info.status_property.sky_launch_status = (
+            common_utils.ProcessStatus.SUCCEEDED)
+        info.status_property.service_ready_now = True
+        result = info.to_info_dict(with_handle=False,
+                                   with_url=False,
+                                   cluster_record=self._cluster_record(),
+                                   quota_hold='zone at 50/50.')
+        assert result['status'] == serve_state.ReplicaStatus.READY
+        assert 'quota_hold' not in result
+
 
 class TestHandlePreemption:
     """Externally terminated replicas are recycled, spot or not.

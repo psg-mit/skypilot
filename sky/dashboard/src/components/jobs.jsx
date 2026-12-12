@@ -3564,6 +3564,13 @@ function PoolsTable({ refreshInterval, setLoading, refreshDataRef }) {
       (worker) => worker.status === 'READY'
     ).length;
     const targetWorkers = pool.target_num_replicas || 0;
+    // Workers whose launch the TPU quota policy holds.
+    const overQuotaWorkers = pool.replica_info.filter(
+      (worker) => worker.quota_hold
+    ).length;
+    if (overQuotaWorkers > 0) {
+      return `${readyWorkers} (target: ${targetWorkers}, ${overQuotaWorkers} over quota)`;
+    }
     return `${readyWorkers} (target: ${targetWorkers})`;
   };
 

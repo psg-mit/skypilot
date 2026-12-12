@@ -577,7 +577,8 @@ class ReplicaInfo:
                      with_handle: bool,
                      with_url: bool = True,
                      cluster_record: Any = _NOT_PROVIDED,
-                     launch_progress: Optional[str] = None) -> Dict[str, Any]:
+                     launch_progress: Optional[str] = None,
+                     quota_hold: Optional[str] = None) -> Dict[str, Any]:
         """Build the dashboard/CLI view dict for this replica.
 
         Args:
@@ -596,6 +597,10 @@ class ReplicaInfo:
                 reason, if any. For a PROVISIONING replica its detail (e.g.
                 'waiting for queue admission') is exposed as
                 ``status_detail``.
+            quota_hold: why the TPU quota policy holds this replica's launch,
+                if it does (``tpu_quota.quota_holds``). For a PROVISIONING
+                replica it is exposed as ``quota_hold``, with the status
+                detail 'over quota'.
         """
         if cluster_record is _NOT_PROVIDED:
             cluster_record = global_user_state.get_cluster_from_name(
@@ -614,9 +619,15 @@ class ReplicaInfo:
                             if cluster_record is not None else None),
         }
         if info_dict['status'] == serve_state.ReplicaStatus.PROVISIONING:
-            status_detail = launch_progress_detail(launch_progress)
-            if status_detail is not None:
-                info_dict['status_detail'] = status_detail
+            if quota_hold is not None:
+                # The launch waits in the API server's request queue and has
+                # not reached the cloud, so no launch progress applies.
+                info_dict['quota_hold'] = quota_hold
+                info_dict['status_detail'] = 'over quota'
+            else:
+                status_detail = launch_progress_detail(launch_progress)
+                if status_detail is not None:
+                    info_dict['status_detail'] = status_detail
         # Resolve the handle once. When the cluster row is missing, the
         # handle is also missing (they live in the same row), so
         # short-circuit to avoid an extra DB lookup.
