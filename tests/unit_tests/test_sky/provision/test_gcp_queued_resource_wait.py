@@ -691,6 +691,65 @@ def test_journal_without_submit_time_is_timed_from_its_start(
         wait.validate_teardown(PROJECT, ZONE, CLUSTER, {})
 
 
+def _legacy_journal(name):
+    """Strip the journal to the fields written before send times existed."""
+    value = wait.load(_path())
+    del value['resources'][name]['submitted_at']
+    del value['queue_started_at']
+    wait.save(_path(), value)
+
+
+@pytest.mark.parametrize('finished_hours_ago,written_hours_ago,resolved', [
+    (5, 0, True),
+    (None, 5, True),
+    (None, 0, False),
+    (0, 0, False),
+    (0, 5, True),
+])
+def test_journal_without_any_send_time_is_bounded_by_its_request_and_write(
+        queue, monkeypatch, finished_hours_ago, written_hours_ago, resolved):
+    """A journal that records no send time is timed from the earlier of its
+    creating request's finish and its last write: either bounds the RPC."""
+    import os  # pylint: disable=import-outside-toplevel
+    import time  # pylint: disable=import-outside-toplevel
+    name, _ = _lost_create(queue)
+    _legacy_journal(name)
+    now = time.time()
+    written = now - written_hours_ago * 3600
+    os.utime(_path(), (written, written))
+    if finished_hours_ago is None:
+        request = None  # Pruned before its journal was protected.
+    else:
+        request = mock.Mock(finished_at=now - finished_hours_ago * 3600)
+    monkeypatch.setattr(
+        requests, 'get_request', lambda request_id: request
+        if request_id == 'original' else None)
+    if resolved:
+        wait.validate_teardown(PROJECT, ZONE, CLUSTER, {})
+        assert wait.load(_path())['resources'][name]['phase'] == 'absent'
+    else:
+        with pytest.raises(common.ProvisionerError,
+                           match='Unresolved TPU create'):
+            wait.validate_teardown(PROJECT, ZONE, CLUSTER, {})
+        assert wait.load(_path())['resources'][name]['phase'] == 'submitting'
+
+
+def test_journal_without_any_send_time_still_needs_a_404(queue, monkeypatch):
+    import os  # pylint: disable=import-outside-toplevel
+    import time  # pylint: disable=import-outside-toplevel
+    api, _ = queue
+    name, _ = _lost_create(queue)
+    _legacy_journal(name)
+    old = time.time() - 5 * 3600
+    os.utime(_path(), (old, old))
+    monkeypatch.setattr(requests, 'get_request', lambda request_id: None)
+    api.get.side_effect = None
+    api.get.return_value.execute.side_effect = _http_error(403)
+    with pytest.raises(common.ProvisionerError, match='Unresolved TPU create'):
+        wait.validate_teardown(PROJECT, ZONE, CLUSTER, {})
+    assert wait.load(_path())['resources'][name]['phase'] == 'submitting'
+
+
 def test_resumed_wait_on_an_absent_create_ends(queue, monkeypatch):
     name, _ = _lost_create(queue)
     monkeypatch.setattr(wait, 'UNCERTAIN_CREATE_GRACE', 0)
