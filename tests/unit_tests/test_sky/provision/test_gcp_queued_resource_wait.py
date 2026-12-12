@@ -615,3 +615,86 @@ def test_project_alias_is_resolved_from_authenticated_project_response(
     else:
         with pytest.raises(ValueError):
             wait.canonical_parent(PROJECT, ZONE)
+
+
+def _lost_create(queue):
+    """A create RPC whose response was lost before any resource existed."""
+    api, _ = queue
+    api.create.return_value.execute.side_effect = TimeoutError()
+    api.create.side_effect = None
+    with pytest.raises(exceptions.ExecutionPausedError):
+        _create()
+    value = wait.load(_path())
+    (name, row), = value['resources'].items()
+    assert row['phase'] == 'submitting'
+    return name, row
+
+
+def test_create_records_when_the_rpc_was_sent(queue):
+    _, row = _lost_create(queue)
+    assert row['submitted_at'] >= wait.load(_path())['queue_started_at']
+
+
+def test_absent_unconfirmed_create_is_resolved_after_grace(queue, monkeypatch):
+    """Teardown settles an old unconfirmed create the provider 404s, so the
+    cluster's record no longer stays in INIT for good."""
+    name, _ = _lost_create(queue)
+    monkeypatch.setattr(wait, 'UNCERTAIN_CREATE_GRACE', 0)
+    wait.validate_teardown(PROJECT, ZONE, CLUSTER, {})
+    row = wait.load(_path())['resources'][name]
+    assert row['phase'] == 'absent' and row['absent_at']
+    wait.retire(PROJECT, ZONE, CLUSTER)
+    assert wait.load(_path())['stage'] == 'retired'
+
+
+def test_unconfirmed_create_within_grace_stays_unresolved(queue):
+    """A response lost moments ago may still be in flight: no teardown."""
+    name, _ = _lost_create(queue)
+    with pytest.raises(common.ProvisionerError, match='Unresolved TPU create'):
+        wait.validate_teardown(PROJECT, ZONE, CLUSTER, {})
+    assert wait.load(_path())['resources'][name]['phase'] == 'submitting'
+
+
+@pytest.mark.parametrize('answer', ['exists', 500, 'timeout'])
+def test_only_a_404_resolves_an_unconfirmed_create(queue, monkeypatch, answer):
+    api, resources = queue
+    name, _ = _lost_create(queue)
+    monkeypatch.setattr(wait, 'UNCERTAIN_CREATE_GRACE', 0)
+    if answer == 'exists':
+        # Readable by name, though the label-filtered listing omitted it.
+        resources[name] = dict(name=name, createTime='generation-1')
+    else:
+        error = _http_error(answer) if answer == 500 else TimeoutError()
+        api.get.side_effect = None
+        api.get.return_value.execute.side_effect = error
+    with pytest.raises(common.ProvisionerError, match='Unresolved TPU create'):
+        wait.validate_teardown(PROJECT, ZONE, CLUSTER, {})
+    assert wait.load(_path())['resources'][name]['phase'] == 'submitting'
+
+
+def test_journal_without_submit_time_is_timed_from_its_start(
+        queue, monkeypatch):
+    name, _ = _lost_create(queue)
+    value = wait.load(_path())
+    del value['resources'][name]['submitted_at']
+    value['queue_started_at'] = 0.0
+    wait.save(_path(), value)
+    wait.validate_teardown(PROJECT, ZONE, CLUSTER, {})
+    assert wait.load(_path())['resources'][name]['phase'] == 'absent'
+    # A journal that started within the grace stays unresolved.
+    value = wait.load(_path())
+    value['resources'][name]['phase'] = 'submitting'
+    import time  # pylint: disable=import-outside-toplevel
+    value['queue_started_at'] = time.time()
+    wait.save(_path(), value)
+    with pytest.raises(common.ProvisionerError):
+        wait.validate_teardown(PROJECT, ZONE, CLUSTER, {})
+
+
+def test_resumed_wait_on_an_absent_create_ends(queue, monkeypatch):
+    name, _ = _lost_create(queue)
+    monkeypatch.setattr(wait, 'UNCERTAIN_CREATE_GRACE', 0)
+    wait.validate_teardown(PROJECT, ZONE, CLUSTER, {})
+    assert wait.check(_path()) is True
+    with pytest.raises(Exception, match='absent after an unconfirmed create'):
+        wait.check(_path(), raise_terminal=True)

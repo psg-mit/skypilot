@@ -30,6 +30,14 @@ QUEUE_TIMEOUT = 7 * 24 * 60 * 60
 _LEGACY_QUEUE_TIMEOUT = 6000
 PROVISIONING_GRACE = 900
 DEFINITIVE_CREATE_ERRORS = (400, 401, 403, 429)
+# How long after an unconfirmed create RPC its absence from the provider counts
+# as proof that it never created a resource. A create the provider accepted is
+# listed and readable by name at once; a request still in flight after this
+# long is impossible, since every client and proxy timeout is far shorter.
+UNCERTAIN_CREATE_GRACE = 60 * 60
+# Phases of a resource that holds no provider allocation: never sent, rejected
+# by the provider, or an unconfirmed create the provider proved never existed.
+_UNALLOCATED_PHASES = ('prepared', 'rejected', 'absent')
 
 
 def journal_path(request_id: str, project: str, zone: str,
@@ -202,7 +210,7 @@ def retire(project: str, zone: str, cluster: str) -> None:
         if (value['project'], value['zone'],
                 value['cluster']) == (project, zone, cluster):
             for name, row in value['resources'].items():
-                if row['phase'] in ('prepared', 'rejected'):
+                if row['phase'] in _UNALLOCATED_PHASES:
                     continue
                 if not row.get('create_time'):
                     raise common.ProvisionerError(
@@ -242,11 +250,47 @@ def validate_teardown(project: str, zone: str, cluster: str,
                     ) from error
                 row['create_time'] = resources[name]['createTime']
                 row['phase'] = 'observed'
-            elif (row['phase'] not in ('prepared', 'rejected') and
+            elif (row['phase'] not in _UNALLOCATED_PHASES and
                   not row.get('create_time')):
-                raise common.ProvisionerError(
-                    f'Unresolved TPU create {name}; retain ownership')
+                if not resolve_absent_create(value, name, row):
+                    raise common.ProvisionerError(
+                        f'Unresolved TPU create {name}; retain ownership')
         save(path, value)
+
+
+def resolve_absent_create(value: dict, name: str, row: dict) -> bool:
+    """Settle an unconfirmed create that the provider proves never existed.
+
+    A create RPC whose outcome was lost (`submitting`, or `submitted` with no
+    observed creation time) leaves a row no teardown could retire, so the
+    cluster's record and its pool worker stayed in INIT and FAILED_CLEANUP
+    for good. Once `UNCERTAIN_CREATE_GRACE` has passed since the RPC was sent,
+    a 404 for the exact request name proves no allocation exists to protect:
+    the row becomes `absent` and teardown proceeds. Any other answer, or an
+    earlier one, keeps the row unresolved. Rows without `submitted_at`
+    (journals written before it was recorded) are timed from the journal's
+    `queue_started_at`, which precedes the RPC.
+
+    Returns True when the row was resolved; the caller saves the journal.
+    """
+    if row['phase'] not in ('submitting',
+                            'submitted') or row.get('create_time'):
+        return False
+    sent_at = row.get('submitted_at', value.get('queue_started_at'))
+    if sent_at is None or time.time() - float(sent_at) < UNCERTAIN_CREATE_GRACE:
+        return False
+    try:
+        _resources().get(name=name).execute(num_retries=2)
+    except gcp.http_error_exception() as error:
+        if error.resp.status != 404:
+            return False
+    except Exception:  # pylint: disable=broad-except
+        return False
+    else:
+        return False
+    row['phase'] = 'absent'
+    row['absent_at'] = time.time()
+    return True
 
 
 def prepare(path: pathlib.Path, project: str, zone: str, cluster: str,
@@ -417,6 +461,14 @@ def check(path: pathlib.Path, *, raise_terminal: bool = False) -> bool:
             if raise_terminal:
                 _raise_terminal(name, row['create_error'])
             return True
+        if row['phase'] == 'absent':
+            # Teardown proved this unconfirmed create never existed.
+            if raise_terminal:
+                _raise_terminal(
+                    name,
+                    dict(message='Queued resource absent after an '
+                         'unconfirmed create'))
+            return True
         try:
             operation_error = _operation_error(row)
             if operation_error:
@@ -493,6 +545,7 @@ def create(path: pathlib.Path) -> list:
             pause(path,
                   'TPU request name already exists; reconciliation required')
         row['phase'] = 'submitting'
+        row['submitted_at'] = time.time()
         save(path, value)
         try:
             operation = api.create(
