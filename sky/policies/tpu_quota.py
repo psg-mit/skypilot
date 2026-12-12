@@ -497,6 +497,14 @@ def current_usage(unit: str) -> Tuple[Dict[str, Usage], Usage]:
     Counts the clusters of all users, the managed jobs of all users that have
     no cluster yet, and the reservations of admitted launch requests whose
     cluster or job is not visible yet.
+
+    A cluster in INIT with no active launch request counts only if it still
+    holds something: a queued-resource cluster only while GCP lists its
+    request. A launch that failed and whose cleanup never completed leaves
+    such a record behind for good, holding neither a TPU nor a request, and
+    counting it would park every later launch of its family. A zone that
+    cannot be listed counts its records, as does a cluster that requests no
+    queued resource.
     """
     by_user: Dict[str, Usage] = {}
     total: Usage = {}
@@ -509,6 +517,29 @@ def current_usage(unit: str) -> Tuple[Dict[str, Usage], Usage]:
         _add_accelerators(user_usage, accelerators, num_nodes, unit, use_spot)
         _add_accelerators(total, accelerators, num_nodes, unit, use_spot)
 
+    launching = _active_launch_clusters()
+    listed: Dict[str, Optional[Set[str]]] = {}
+
+    def _holds_something(record: Dict[str, Any]) -> bool:
+        handle = record.get('handle')
+        launched = getattr(handle, 'launched_resources', None)
+        args = getattr(launched, 'accelerator_args', None)
+        zone = getattr(launched, 'zone', None)
+        name_on_cloud = getattr(handle, 'cluster_name_on_cloud', None)
+        if not (isinstance(args, dict) and args.get('gcp_queued_resource') and
+                isinstance(zone, str) and isinstance(name_on_cloud, str)):
+            return True
+        if zone not in listed:
+            try:
+                listed[zone] = set(_zone_queued_resources(zone)[1])
+            except Exception as e:  # pylint: disable=broad-except
+                logger.warning(f'Counting INIT clusters in {zone} without '
+                               'checking their queued resources: '
+                               f'{common_utils.format_exception(e)}')
+                listed[zone] = None
+        owners = listed[zone]
+        return owners is None or name_on_cloud in owners
+
     for record in _cluster_records():
         status = record.get('status')
         if status not in (status_lib.ClusterStatus.UP,
@@ -517,6 +548,10 @@ def current_usage(unit: str) -> Tuple[Dict[str, Usage], Usage]:
         visible_clusters.add(str(record.get('name')))
         accelerators = _cluster_accelerators(record)
         if not accelerators:
+            continue
+        if (status == status_lib.ClusterStatus.INIT and
+                str(record.get('name')) not in launching and
+                not _holds_something(record)):
             continue
         _account(record.get('user_name'), accelerators,
                  int(record.get('num_nodes') or 1), _cluster_use_spot(record))

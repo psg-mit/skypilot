@@ -10,6 +10,17 @@ create, missing resource, changed generation, or changed contract parks for
 reconciliation without replacement or teardown. Native teardown retires the
 journal only after the complete cluster's queued resources are absent.
 
+An unconfirmed create (a create RPC whose outcome was lost, with no observed
+creation time) is settled only at teardown, and only once it is provably
+absent: at least `UNCERTAIN_CREATE_GRACE` (one hour) after the RPC was sent,
+the provider answers 404 for its exact queued-resource name. The row then
+becomes `absent`, holds no allocation, and teardown and retirement proceed.
+Any other answer, or an earlier one, keeps the row unresolved. Without this,
+a launch that failed mid-create (for example on a locked database) left a
+cluster record in INIT and its pool worker in FAILED_CLEANUP permanently,
+since every teardown refused with "Unresolved TPU create". Journals written
+before rows recorded `submitted_at` are timed from `queue_started_at`.
+
 The capacity-wait deadline is seven days (604,800 seconds) from the original
 allocation intent, for both durable API requests and blocking launches.
 Reentry and server restarts do not restart that clock. The first observed

@@ -1813,3 +1813,55 @@ def test_load_reclaims_tolerates_bad_file(reclaims_file):
     assert tpu_quota.load_reclaims() == {}
     reclaims_file.write_text('[]')
     assert tpu_quota.load_reclaims() == {}
+
+
+def _stale_candidate(name, user='alice', zone='us-central2-b', queued=True):
+    record = _cluster(user, {'tpu-v4-8': 1},
+                      name=name,
+                      status=status_lib.ClusterStatus.INIT)
+    record['handle'].cluster_name_on_cloud = f'{name}-abcd'
+    record['handle'].launched_resources.zone = zone
+    record['handle'].launched_resources.use_spot = True
+    record['handle'].launched_resources.accelerator_args = ({
+        'gcp_queued_resource': True
+    } if queued else {})
+    return record
+
+
+def test_init_record_holding_nothing_is_not_counted(usage):
+    usage['clusters'] = [
+        # Launch over, request gone: a leftover of a failed cleanup.
+        _stale_candidate('stale'),
+        # Launch over, but GCP still lists its request.
+        _stale_candidate('held'),
+        # Launch still active, request not listed yet.
+        _stale_candidate('launching'),
+        # Not a queued-resource cluster: counted as before.
+        _stale_candidate('node', queued=False),
+        _cluster('alice', {'tpu-v4-8': 1}, name='up'),
+    ]
+    usage['launching'] = {'launching'}
+    usage['queued']['us-central2-b'] = (1, {'held-abcd': _waiting()})
+    by_user, total = tpu_quota.current_usage('chips')
+    # held, launching and node are spot v4-8s; up is on-demand.
+    assert total == {'v4-spot': 12, 'v4': 4}
+    assert by_user == {'alice': {'v4-spot': 12, 'v4': 4}}
+
+
+def test_init_records_count_when_their_zone_cannot_be_listed(usage):
+    usage['clusters'] = [_stale_candidate('stale')]
+    usage['launching'] = set()
+    usage['queued']['us-central2-b'] = RuntimeError('unreachable')
+    assert tpu_quota.current_usage('chips')[1] == {'v4-spot': 4}
+
+
+def test_stale_init_records_no_longer_park_launches(quota_file, usage):
+    quota_file({
+        'unit': 'chips',
+        'pool': {
+            'v4-spot': 8
+        },
+    })
+    usage['clusters'] = [_stale_candidate(f's{i}') for i in range(5)]
+    usage['launching'] = set()
+    _apply(_request('bob', 'tpu-v4-8', use_spot=True))
