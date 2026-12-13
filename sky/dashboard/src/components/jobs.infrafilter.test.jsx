@@ -100,6 +100,7 @@ jest.mock('@/lib/jobs-cache-manager', () => ({
 
 import {
   act,
+  configure,
   fireEvent,
   render,
   screen,
@@ -113,6 +114,15 @@ import {
   JOB_FILTER_SCHEMA,
   jobInfraSpec,
 } from '@/components/jobs';
+
+// Each wait here spans renders of the whole ManagedJobs page. A test takes
+// 0.4-0.85 s alone, but several times that when jest runs every suite in
+// parallel on a busy machine, which outlasts both the library's 1 s default
+// for findBy* and waitFor and jest's 5 s default per test while the page is
+// still on its way to the right state. Jest gives each test file its own
+// environment, so both budgets apply to this file only.
+configure({ asyncUtilTimeout: 10000 });
+jest.setTimeout(30000);
 
 const job = (id, name, cloud, region, accelerators) => ({
   id,

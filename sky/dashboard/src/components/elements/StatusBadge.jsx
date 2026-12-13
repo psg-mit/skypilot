@@ -80,6 +80,9 @@ export const getStatusStyle = (status) => {
       return 'bg-red-50 text-red-700';
     case 'PREEMPTED':
       return 'bg-purple-50 text-purple-700';
+    // A PROVISIONING worker whose launch the TPU quota policy holds.
+    case 'OVER_QUOTA':
+      return 'bg-amber-50 text-amber-700';
     case 'UNKNOWN':
       return 'bg-gray-100 text-gray-800';
 
@@ -145,6 +148,7 @@ export const getStatusIcon = (status) => {
     case 'UNKNOWN':
       return <SquareIcon className="w-3 h-3 mr-1" />;
     case 'PREEMPTED':
+    case 'OVER_QUOTA':
       return <PauseIcon className="w-3 h-3 mr-1" />;
     default:
       return <FilledCircleIcon className="w-3 h-3 mr-1" />;

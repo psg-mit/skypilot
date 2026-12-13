@@ -430,6 +430,36 @@ def test_under_share_waiters_parses_markers(usage):
     assert not tpu_quota.under_share_waiters('v6e', 'me')
 
 
+def _parked_launch(cluster_name, status_msg):
+    request = _parked(cluster_name, status_msg)
+    request.cluster_name = cluster_name
+    return request
+
+
+def test_quota_holds_reads_marked_launches(usage):
+    usage['parked'] = [
+        _parked_launch(
+            'w-1', '[tpu-quota queued:us-central2-b over-share] '
+            '[tpu-quota queued-resources] ellieyhc waits for 1 '
+            'queued-resource request(s): us-central2-b: ellieyhc at 14/12, '
+            'zone at 50/50. (retrying in 60s)'),
+        _parked_launch(
+            'w-2', '[tpu-quota v5p under-share] alice is at 0/96 v5p chips '
+            'and the pool is full (384/384). Waiting for 4 chips to free '
+            'up. (waiting to resume)'),
+        _parked_launch(
+            'w-3', 'Waiting for the TPU quota admission lock. '
+            '(retrying in 60s)'),
+        _parked_launch(None, '[tpu-quota v5p over-share] x'),
+    ]
+    assert tpu_quota.quota_holds() == {
+        'w-1': 'ellieyhc waits for 1 queued-resource request(s): '
+               'us-central2-b: ellieyhc at 14/12, zone at 50/50.',
+        'w-2': 'alice is at 0/96 v5p chips and the pool is full (384/384). '
+               'Waiting for 4 chips to free up.',
+    }
+
+
 @pytest.mark.usefixtures('usage')
 def test_rejects_request_larger_than_pool(quota_file):
     quota_file(_LIMITS)

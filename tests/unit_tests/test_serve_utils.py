@@ -1012,3 +1012,49 @@ class TestHaRecoveryDefensiveOnAliveCheckException:
             # recovery script lookup or run must NOT happen — we skipped early
             mock_script.assert_not_called()
             mock_runner_cls.return_value.run.assert_not_called()
+
+
+class TestQuotaHolds:
+    """Pool status reads the TPU quota policy's held launches."""
+
+    @staticmethod
+    def _replica(status):
+        return mock.MagicMock(status=status, cluster_name='w-1')
+
+    def test_read_on_the_api_server(self, monkeypatch):
+        from sky.policies import tpu_quota
+        from sky.serve import serve_state
+        monkeypatch.setenv('IS_SKYPILOT_SERVER', '1')
+        monkeypatch.setattr(tpu_quota, 'quota_holds',
+                            lambda: {'w-1': 'zone at 50/50.'})
+        replicas = [self._replica(serve_state.ReplicaStatus.PROVISIONING)]
+        assert serve_utils._quota_holds(replicas) == {'w-1': 'zone at 50/50.'}
+
+    def test_skipped_off_the_api_server(self, monkeypatch):
+        from sky.policies import tpu_quota
+        from sky.serve import serve_state
+        monkeypatch.delenv('IS_SKYPILOT_SERVER', raising=False)
+        reader = mock.MagicMock()
+        monkeypatch.setattr(tpu_quota, 'quota_holds', reader)
+        replicas = [self._replica(serve_state.ReplicaStatus.PROVISIONING)]
+        assert serve_utils._quota_holds(replicas) == {}
+        reader.assert_not_called()
+
+    def test_skipped_without_a_provisioning_replica(self, monkeypatch):
+        from sky.policies import tpu_quota
+        from sky.serve import serve_state
+        monkeypatch.setenv('IS_SKYPILOT_SERVER', '1')
+        reader = mock.MagicMock()
+        monkeypatch.setattr(tpu_quota, 'quota_holds', reader)
+        replicas = [self._replica(serve_state.ReplicaStatus.READY)]
+        assert serve_utils._quota_holds(replicas) == {}
+        reader.assert_not_called()
+
+    def test_a_failed_read_reports_no_holds(self, monkeypatch):
+        from sky.policies import tpu_quota
+        from sky.serve import serve_state
+        monkeypatch.setenv('IS_SKYPILOT_SERVER', '1')
+        monkeypatch.setattr(tpu_quota, 'quota_holds',
+                            mock.MagicMock(side_effect=RuntimeError('db')))
+        replicas = [self._replica(serve_state.ReplicaStatus.PROVISIONING)]
+        assert serve_utils._quota_holds(replicas) == {}

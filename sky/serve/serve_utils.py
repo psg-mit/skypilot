@@ -853,6 +853,28 @@ def get_yaml_content(service_name: str, version: int) -> str:
         return f.read()
 
 
+def _quota_holds(replica_infos: List[Any]) -> Dict[str, str]:
+    """Why the TPU quota policy holds each replica's launch, by cluster name.
+
+    A held launch is a parked request in the API server's request database,
+    so only a status read on the API server (consolidation mode) sees it; a
+    controller cluster has no such database and reports no holds.
+    """
+    if os.environ.get(skylet_constants.ENV_VAR_IS_SKYPILOT_SERVER) is None:
+        return {}
+    if not any(info.status == serve_state.ReplicaStatus.PROVISIONING
+               for info in replica_infos):
+        return {}
+    try:
+        # pylint: disable=import-outside-toplevel
+        from sky.policies import tpu_quota
+        return tpu_quota.quota_holds()
+    except Exception as e:  # pylint: disable=broad-except
+        logger.warning('Failed to read the TPU quota holds: '
+                       f'{common_utils.format_exception(e)}')
+        return {}
+
+
 def _get_service_status(
         service_name: str,
         pool: bool,
@@ -938,6 +960,7 @@ def _get_service_status(
             global_user_state.get_last_cluster_event_of_type_multiple(
                 provisioning_hashes,
                 global_user_state.ClusterEventType.LAUNCH_PROGRESS))
+        quota_holds = _quota_holds(replica_infos)
         replica_info_dicts = []
         for info in replica_infos:
             cluster_record = cluster_records[info.cluster_name]
@@ -951,6 +974,7 @@ def _get_service_status(
                     with_url=not pool,
                     cluster_record=cluster_record,
                     launch_progress=launch_progress,
+                    quota_hold=quota_holds.get(info.cluster_name),
                 ))
         record['replica_info'] = replica_info_dicts
         if pool:
