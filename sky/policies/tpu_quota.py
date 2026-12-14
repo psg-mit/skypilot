@@ -119,7 +119,9 @@ from sky import admin_policy
 from sky import exceptions
 from sky import sky_logging
 from sky.backends import backend_utils
+from sky.jobs import constants as managed_job_constants
 from sky.jobs import state as managed_job_state
+from sky.jobs import utils as managed_job_utils
 from sky.jobs.server import core as managed_jobs_core
 from sky.server import constants as server_constants
 from sky.server.requests import payloads
@@ -451,6 +453,14 @@ def _cluster_records() -> List[Dict[str, Any]]:
                                       _include_is_managed=True)
 
 
+# The default queue fields leave out the job's owner and its cluster, which the
+# policy needs to charge a job to its user and to match it to the cluster that
+# `_cluster_records` already counts.
+_JOB_FIELDS = list(managed_job_constants.DEFAULT_MANAGED_JOB_FIELDS) + [
+    'user_name', 'current_cluster_name'
+]
+
+
 def _job_records() -> List[Dict[str, Any]]:
     """Unfinished managed jobs of all users.
 
@@ -459,14 +469,33 @@ def _job_records() -> List[Dict[str, Any]]:
     jobs' usage could exceed the pool.
     """
     try:
-        return managed_jobs_core.queue(refresh=False,
-                                       skip_finished=True,
-                                       all_users=True)
+        jobs, _, _, _, _ = managed_jobs_core.queue_v2(refresh=False,
+                                                      skip_finished=True,
+                                                      all_users=True,
+                                                      fields=_JOB_FIELDS)
+        return jobs
     except exceptions.ClusterNotUpError:
         return []
     except Exception as e:  # pylint: disable=broad-except
         raise paused_error('Failed to read the managed jobs for the TPU quota: '
                            f'{common_utils.format_exception(e)}') from e
+
+
+def _job_cluster_name(record: Dict[str, Any]) -> Optional[str]:
+    """The name of the cluster a managed job runs on, or None if unknown.
+
+    The jobs controller records `current_cluster_name` only for a job on a pool
+    worker; any other job's cluster is named from its task name and job id.
+    """
+    name = record.get('current_cluster_name')
+    if name:
+        return str(name)
+    task_name = record.get('task_name')
+    job_id = record.get('job_id')
+    if task_name is None or job_id is None:
+        return None
+    return managed_job_utils.generate_managed_job_cluster_name(
+        str(task_name), int(job_id))
 
 
 def _cluster_use_spot(record: Dict[str, Any]) -> bool:
@@ -566,7 +595,7 @@ def current_usage(unit: str) -> Tuple[Dict[str, Usage], Usage]:
         if record.get('pool'):
             # The job runs on a pool worker, which is counted as a cluster.
             continue
-        if record.get('current_cluster_name') in visible_clusters:
+        if _job_cluster_name(record) in visible_clusters:
             # The job's cluster is counted above.
             continue
         accelerators = record.get('accelerators')
@@ -893,9 +922,9 @@ def victim_classifier(
     """Classifies a holding as a pool worker, a managed job's cluster or
     any other cluster; every holding is reclaimable."""
     job_clusters = {
-        str(record.get('current_cluster_name'))
-        for record in job_records
-        if record.get('current_cluster_name') and not record.get('pool')
+        name for name in (_job_cluster_name(record)
+                          for record in job_records
+                          if not record.get('pool')) if name is not None
     }
     workers: Optional[Dict[str, Tuple[str, int]]] = None
 

@@ -15,6 +15,7 @@ from sky import resources as resources_lib
 from sky.backends import backend_utils
 from sky.clouds.gcp import GCP
 from sky.jobs import state as managed_job_state
+from sky.jobs import utils as managed_job_utils
 from sky.jobs.server import core as managed_jobs_core
 from sky.policies import tpu_quota
 from sky.server.requests import payloads
@@ -827,14 +828,49 @@ def test_pool_definition_checks_worker_size_only(quota_file, usage,
 
 def test_job_records_without_jobs_controller_is_empty(monkeypatch):
     monkeypatch.setattr(
-        managed_jobs_core, 'queue',
+        managed_jobs_core, 'queue_v2',
         mock.MagicMock(side_effect=exceptions.ClusterNotUpError(
             'No in-progress managed jobs.')))
     assert not tpu_quota._job_records()  # pylint: disable=protected-access
 
 
+def test_job_records_request_owner_and_cluster(monkeypatch):
+    job = {'job_id': 4198, 'user_name': 'bob'}
+    queue_v2 = mock.MagicMock(return_value=([job], 1, {}, 1, []))
+    monkeypatch.setattr(managed_jobs_core, 'queue_v2', queue_v2)
+    assert tpu_quota._job_records() == [job]  # pylint: disable=protected-access
+    kwargs = queue_v2.call_args.kwargs
+    assert (kwargs['skip_finished'], kwargs['all_users']) == (True, True)
+    assert {
+        'user_name', 'current_cluster_name', 'task_name', 'job_id', 'resources',
+        'status', 'pool'
+    } <= set(kwargs['fields'])
+
+
+def test_job_cluster_named_from_task_is_counted_once(usage):
+    # The jobs controller leaves `current_cluster_name` empty for a job that
+    # is not on a pool; its cluster is named from the task name and job id.
+    cluster = managed_job_utils.generate_managed_job_cluster_name(
+        'harvest', 4198)
+    usage['clusters'] = [
+        _cluster('bob', {'tpu-v5p-8': 1}, name=cluster),
+    ]
+    usage['clusters'][0]['handle'].launched_resources.use_spot = True
+    running = _job('bob',
+                   '1x[tpu-v5p-8:1][Spot]',
+                   status=managed_job_state.ManagedJobStatus.RUNNING,
+                   name='harvest')
+    running.update({'task_name': 'harvest', 'job_id': 4198})
+    pending = _job('bob', '1x[tpu-v5p-8:1][Spot]', name='train')
+    pending.update({'task_name': 'train', 'job_id': 4202})
+    usage['jobs'] = [running, pending]
+    by_user, total = tpu_quota.current_usage('chips')
+    assert by_user == {'bob': {'v5p-spot': 8}}
+    assert total == {'v5p-spot': 8}
+
+
 def test_job_records_failure_parks(monkeypatch):
-    monkeypatch.setattr(managed_jobs_core, 'queue',
+    monkeypatch.setattr(managed_jobs_core, 'queue_v2',
                         mock.MagicMock(side_effect=RuntimeError('ssh failed')))
     with pytest.raises(exceptions.ExecutionPausedError,
                        match='Failed to read the managed jobs'):
@@ -848,7 +884,7 @@ def test_job_records_failure_parks_through_admin_policy_utils(
     monkeypatch.setattr(tpu_quota, '_running_requests', lambda: [])
     monkeypatch.setattr(tpu_quota, '_parked_requests', lambda: [])
     monkeypatch.setattr(
-        managed_jobs_core, 'queue',
+        managed_jobs_core, 'queue_v2',
         mock.MagicMock(side_effect=exceptions.ClusterNotUpError('none')))
     config = config_utils.Config.from_dict(
         {'admin_policy': 'sky.policies.tpu_quota.TPUQuotaPolicy'})
@@ -1686,11 +1722,19 @@ def test_classifier(monkeypatch):
             'current_cluster_name': 'pooled-job',
             'pool': 'ellie-v4-spot'
         },
+        {
+            'current_cluster_name': None,
+            'task_name': 'harvest',
+            'job_id': 4198,
+            'pool': None
+        },
     ])
     worker = classify(H('bob', 'ellie-v4-spot-7', 'x', [WAIT]))
     assert (worker.kind, worker.pool, worker.replica_id) == ('pool-worker',
                                                              'ellie-v4-spot', 7)
     assert classify(H('bob', 'job-12', 'x', [WAIT])).kind == 'job-cluster'
+    named = managed_job_utils.generate_managed_job_cluster_name('harvest', 4198)
+    assert classify(H('bob', named, 'x', [WAIT])).kind == 'job-cluster'
     # Any other cluster, such as one from `sky launch`, is reclaimable too.
     assert classify(H('bob', 'pooled-job', 'x', [WAIT])).kind == 'cluster'
     assert classify(H('bob', 'my-dev-box', 'x', [WAIT])).kind == 'cluster'
