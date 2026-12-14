@@ -32,7 +32,6 @@ Example: :doc:`Batch Text Classification with Pools </examples/applications/pool
 
   Pools is a beta feature. Some features are not yet supported, but are on the roadmap:
 
-  - Heterogeneous clusters (e.g., mixed H100 and H200 workers)
   - Fractional GPUs (e.g. a job requesting 0.5 GPUs)
   - Multiple jobs running concurrently on the same worker
 
@@ -397,6 +396,39 @@ The following configuration is equivalent (with :code:`min_workers` implied as 2
   pool:
     workers: 2
     max_workers: 8
+
+Mixing worker types
+~~~~~~~~~~~~~~~~~~~
+
+A pool can hold workers of several accelerator types, each with its own bounds. List one candidate per type under :code:`resources.any_of`, and give each type its bounds under :code:`pool.worker_types`, keyed by its accelerator (:code:`NAME`, or :code:`NAME:COUNT` to tell counts apart):
+
+.. code-block:: yaml
+
+  pool:
+    queue_length_threshold: 1
+    worker_types:
+      tpu-v4-8:
+        workers: 8          # Fixed: always 8 workers of this type.
+      tpu-v5litepod-32:
+        min_workers: 0
+        max_workers: 12
+      tpu-v6e-8:
+        min_workers: 20
+        max_workers: 48
+
+  resources:
+    use_spot: true
+    any_of:
+      - accelerators: tpu-v4-8
+        infra: gcp/us-central2/us-central2-b
+      - accelerators: tpu-v5litepod-32
+        infra: gcp/us-central1/us-central1-a
+      - accelerators: tpu-v6e-8
+        infra: gcp/europe-west4/europe-west4-a
+
+Each key of :code:`worker_types` must match exactly one candidate, and each candidate exactly one key. Each worker launches with its own type's candidate only, so it lands where that candidate says. The pool-level :code:`workers`, :code:`min_workers` and :code:`max_workers` are the sums over the types and cannot be set alongside :code:`worker_types`.
+
+Each type autoscales on its own, by the rules above, from the pending jobs it can run. A job that names one accelerator counts toward that type and runs only on its workers. A job that lists several accelerators (:code:`any_of`) counts toward the type with the most room left below its :code:`max_workers` and runs on the first idle worker that fits it.
 
 Terminate a pool
 ----------------

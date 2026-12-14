@@ -3427,6 +3427,26 @@ def get_pending_jobs_count_by_pool(pool: str) -> int:
         return result[0] if result else 0
 
 
+def get_pending_job_resources_by_pool(pool: str) -> List[str]:
+    """The resources strings of the pending jobs in a pool.
+
+    Selects the same jobs as `get_pending_jobs_count_by_pool`, one entry per
+    pending task, so a pool can tell which worker types its queue needs.
+    """
+    engine = _db_manager.get_engine()
+    with orm.Session(engine) as session:
+        query = sqlalchemy.select(spot_table.c.resources).select_from(
+            job_info_table.join(
+                spot_table, job_info_table.c.spot_job_id ==
+                spot_table.c.spot_job_id)).where(
+                    sqlalchemy.and_(
+                        spot_table.c.status == ManagedJobStatus.PENDING.value,
+                        job_info_table.c.pool == pool,
+                        ~_unfinished_dependency_exists(),
+                    ))
+        return [row[0] or '' for row in session.execute(query).fetchall()]
+
+
 def get_nonterminal_job_ids_by_pool(pool: str,
                                     cluster_name: Optional[str] = None
                                    ) -> List[int]:

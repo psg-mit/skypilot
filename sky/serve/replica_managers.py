@@ -138,11 +138,19 @@ def launch_cluster(replica_id: int,
     try:
         task = task_lib.Task.from_yaml_str(yaml_content)
         if resources_override is not None:
-            resources = task.resources
-            overrided_resources = [
-                r.copy(**resources_override) for r in resources
-            ]
-            task.set_resources(type(resources)(overrided_resources))
+            override = dict(resources_override)
+            worker_type = override.pop(
+                serve_constants.POOL_WORKER_TYPE_OVERRIDE_KEY, None)
+            if worker_type is not None:
+                # A pool worker of one type launches with that type's
+                # candidate only, so it lands where the type is defined.
+                task.set_resources(
+                    serve_utils.resources_for_worker_type(
+                        task.resources, worker_type))
+            if override:
+                resources = task.resources
+                overrided_resources = [r.copy(**override) for r in resources]
+                task.set_resources(type(resources)(overrided_resources))
         task.update_envs({serve_constants.REPLICA_ID_ENV_VAR: str(replica_id)})
 
         logger.info(f'Launching replica (id: {replica_id}) cluster '

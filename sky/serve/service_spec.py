@@ -18,6 +18,50 @@ from sky.utils import yaml_utils
 logger = sky_logging.init_logger(__name__)
 
 
+def _parse_worker_types(
+        worker_types_config: Optional[Dict[str, Dict[str, int]]],
+        workers: Optional[int], min_workers: Optional[int],
+        max_workers: Optional[int]) -> Optional[Dict[str, Dict[str, int]]]:
+    """Normalizes a pool's `worker_types` to min and max workers per type.
+
+    Each type takes `workers: N` (fixed) or both `min_workers` and
+    `max_workers`. The pool-level worker counts are the sums over the types,
+    so they cannot be given alongside `worker_types`.
+    """
+    if worker_types_config is None:
+        return None
+    if (workers is not None or min_workers is not None or
+            max_workers is not None):
+        with ux_utils.print_exception_no_traceback():
+            raise ValueError(
+                'Cannot specify `workers`, `min_workers` or `max_workers` '
+                'together with `worker_types`; set them per worker type.')
+    worker_types: Dict[str, Dict[str, int]] = {}
+    for name, bounds in worker_types_config.items():
+        fixed = bounds.get('workers', None)
+        low = bounds.get('min_workers', None)
+        high = bounds.get('max_workers', None)
+        if fixed is not None:
+            if low is not None or high is not None:
+                with ux_utils.print_exception_no_traceback():
+                    raise ValueError(
+                        f'Worker type {name!r}: specify either `workers` or '
+                        '`min_workers` and `max_workers`, not both.')
+            low = high = fixed
+        elif low is None or high is None:
+            with ux_utils.print_exception_no_traceback():
+                raise ValueError(
+                    f'Worker type {name!r} needs `workers`, or both '
+                    '`min_workers` and `max_workers`.')
+        if low > high:
+            with ux_utils.print_exception_no_traceback():
+                raise ValueError(
+                    f'Worker type {name!r}: min_workers ({low}) must be <= '
+                    f'max_workers ({high}).')
+        worker_types[str(name)] = {'min_workers': low, 'max_workers': high}
+    return worker_types
+
+
 class SkyServiceSpec:
     """SkyServe service specification."""
 
@@ -45,7 +89,11 @@ class SkyServiceSpec:
         pool: Optional[bool] = None,
         queue_length_threshold: Optional[int] = None,
         consecutive_failure_threshold_timeout: Optional[int] = None,
+        worker_types: Optional[Dict[str, Dict[str, int]]] = None,
     ) -> None:
+        if worker_types is not None and not pool:
+            with ux_utils.print_exception_no_traceback():
+                raise ValueError('worker_types is only supported for pool.')
         if pool:
             # For pools, max_replicas should never be specified directly by the
             # user. It should only be set via max_workers in the pool config.
@@ -156,6 +204,12 @@ class SkyServiceSpec:
         self._queue_length_threshold: Optional[int] = queue_length_threshold
         self._consecutive_failure_threshold_timeout: Optional[int] = (
             consecutive_failure_threshold_timeout)
+        # Worker type -> {'min_workers': int, 'max_workers': int}, in the
+        # order the pool YAML lists them.
+        self._worker_types: Optional[Dict[str,
+                                          Dict[str,
+                                               int]]] = (dict(worker_types) if
+                                                         worker_types else None)
 
         self._use_ondemand_fallback: bool = (
             self.dynamic_ondemand_fallback is not None and
@@ -172,6 +226,7 @@ class SkyServiceSpec:
         state.setdefault('_lb_stream_timeout_seconds',
                          constants.DEFAULT_LB_STREAM_TIMEOUT)
         state.setdefault('_consecutive_failure_threshold_timeout', None)
+        state.setdefault('_worker_types', None)
         self.__dict__.update(state)
 
     @staticmethod
@@ -289,6 +344,15 @@ class SkyServiceSpec:
             pool_downscale_delay = pool_config.get('downscale_delay_seconds',
                                                    None)
             workers_config = pool_config.get('workers', workers_config)
+            worker_types = _parse_worker_types(
+                pool_config.get('worker_types', None), workers_config,
+                pool_min_workers, pool_max_workers)
+            if worker_types is not None:
+                service_config['worker_types'] = worker_types
+                pool_min_workers = sum(
+                    t['min_workers'] for t in worker_types.values())
+                pool_max_workers = sum(
+                    t['max_workers'] for t in worker_types.values())
             # Validate: one of workers or max_workers and min_workers must be
             # set.
             if (pool_min_workers is None and pool_max_workers is None and
@@ -440,6 +504,29 @@ class SkyServiceSpec:
                         config[section] = dict()
                     config[section][key] = value
 
+        if self.pool and self.worker_types:
+            pool_section: Dict[str, Any] = {
+                'worker_types': {
+                    name: dict(bounds)
+                    for name, bounds in self.worker_types.items()
+                },
+            }
+            for key, value in (('queue_length_threshold',
+                                self.queue_length_threshold),
+                               ('upscale_delay_seconds',
+                                self.upscale_delay_seconds),
+                               ('downscale_delay_seconds',
+                                self.downscale_delay_seconds)):
+                if value is not None:
+                    pool_section[key] = value
+            config['pool'] = pool_section
+            if (self.initial_delay_seconds !=
+                    constants.DEFAULT_INITIAL_DELAY_SECONDS):
+                add_if_not_none('readiness_probe', 'path', self.readiness_path)
+                add_if_not_none('readiness_probe', 'initial_delay_seconds',
+                                self.initial_delay_seconds)
+            return config
+
         add_if_not_none('pool', None, self._pool)
 
         if self.pool:
@@ -543,6 +630,12 @@ class SkyServiceSpec:
 
     def autoscaling_policy_str(self):
         if self.pool:
+            if self.worker_types:
+                bounds = ', '.join(
+                    f'{name} {b["min_workers"]}-{b["max_workers"]}'
+                    for name, b in self.worker_types.items())
+                return (f'Autoscaling per worker type ({bounds}; queue '
+                        f'threshold: {self.queue_length_threshold})')
             if self.queue_length_threshold is not None:
                 # Autoscaling pool
                 max_plural = '' if self.max_replicas == 1 else 's'
@@ -696,6 +789,11 @@ class SkyServiceSpec:
     def consecutive_failure_threshold_timeout(self) -> Optional[int]:
         return self._consecutive_failure_threshold_timeout
 
+    @property
+    def worker_types(self) -> Optional[Dict[str, Dict[str, int]]]:
+        """Per worker type bounds of a pool, or None for a single type."""
+        return getattr(self, '_worker_types', None)
+
     def copy(self, **override) -> 'SkyServiceSpec':
         return SkyServiceSpec(
             readiness_path=override.pop('readiness_path', self._readiness_path),
@@ -737,4 +835,5 @@ class SkyServiceSpec:
             consecutive_failure_threshold_timeout=override.pop(
                 'consecutive_failure_threshold_timeout',
                 self._consecutive_failure_threshold_timeout),
+            worker_types=override.pop('worker_types', self.worker_types),
         )

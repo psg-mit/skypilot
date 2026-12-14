@@ -80,6 +80,11 @@ AUTOSCALER_DEFAULT_DOWNSCALE_DELAY_SECONDS = 1200
 # When max_workers is set but queue_length_threshold is not specified,
 # this default threshold will be used.
 AUTOSCALER_DEFAULT_QUEUE_LENGTH_THRESHOLD = 1
+
+# Key of a pool worker's resources override that names the worker type (a key
+# of the pool's `worker_types`) the worker is launched as. The replica manager
+# launches the worker with only that type's candidate resources.
+POOL_WORKER_TYPE_OVERRIDE_KEY = '_pool_worker_type'
 # The default controller resources. We use default 257 GB disk space to
 # enable using Azure as controller, since its default image size is 150 GB.
 # TODO(tian): We might need to be careful that service logs can take a lot of
