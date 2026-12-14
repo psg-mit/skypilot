@@ -15,8 +15,8 @@ import shutil
 import time
 import traceback
 import typing
-from typing import (Any, Callable, DefaultDict, Deque, Dict, Iterator, List,
-                    Optional, Set, TextIO, Type, Union)
+from typing import (Any, Callable, DefaultDict, Deque, Dict, Iterable, Iterator,
+                    List, Optional, Set, TextIO, Tuple, Type, Union)
 import uuid
 
 import colorama
@@ -512,6 +512,108 @@ def _start_in_flight(service_name: str) -> bool:
     return service_name in _snapshot_in_flight_start_service_names()
 
 
+_JOB_RESOURCES_STR_RE = re.compile(r'^\d+x\[(.*?)\]')
+
+
+def _parse_worker_type(worker_type: str) -> Tuple[str, Optional[float]]:
+    """Splits a worker type key, `NAME` or `NAME:COUNT`, into its parts."""
+    name, sep, count = worker_type.partition(':')
+    return name.strip(), float(count) if sep else None
+
+
+def worker_type_matches(
+        worker_type: str,
+        accelerators: Optional[Dict[str, Union[int, float]]]) -> bool:
+    """Whether accelerators are those of a pool worker type.
+
+    A key `NAME` matches any count of the accelerator NAME; `NAME:COUNT` only
+    that count. Names compare case-insensitively.
+    """
+    if not accelerators:
+        return False
+    name, count = _parse_worker_type(worker_type)
+    for acc_name, acc_count in accelerators.items():
+        if acc_name.lower() != name.lower():
+            continue
+        if count is None or float(acc_count) == count:
+            return True
+    return False
+
+
+def resources_for_worker_type(task_resources: Iterable['sky.Resources'],
+                              worker_type: str) -> 'sky.Resources':
+    """The one candidate resources of a pool task for a worker type.
+
+    Raises:
+        ValueError: if no candidate, or more than one, matches the type.
+    """
+    matches = [
+        resources for resources in task_resources
+        if worker_type_matches(worker_type, resources.accelerators)
+    ]
+    if len(matches) != 1:
+        with ux_utils.print_exception_no_traceback():
+            raise ValueError(
+                f'Worker type {worker_type!r} must match exactly one of the '
+                f'pool\'s candidate resources by accelerator; it matches '
+                f'{len(matches)}.')
+    return matches[0]
+
+
+def validate_pool_worker_types(task_resources: Iterable['sky.Resources'],
+                               worker_types: Iterable[str]) -> None:
+    """Checks that worker types and candidate resources pair up one to one.
+
+    Raises:
+        ValueError: if a worker type matches no candidate or several, or a
+            candidate matches no worker type or several.
+    """
+    candidates = list(task_resources)
+    types = list(worker_types)
+    for worker_type in types:
+        resources_for_worker_type(candidates, worker_type)
+    for resources in candidates:
+        matching = [
+            worker_type for worker_type in types
+            if worker_type_matches(worker_type, resources.accelerators)
+        ]
+        if len(matching) != 1:
+            with ux_utils.print_exception_no_traceback():
+                raise ValueError(
+                    f'Each of the pool\'s candidate resources must match '
+                    f'exactly one key of `worker_types`; {resources} matches '
+                    f'{matching or "none"}.')
+
+
+def worker_types_for_job_resources(resources_str: str,
+                                   worker_types: Iterable[str]) -> List[str]:
+    """The worker types a pending job can run on, from its resources string.
+
+    The string is the managed job's display form, e.g. `1x[tpu-v6e-8:1]` or
+    `1x[tpu-v4-8:1, tpu-v6e-8:1][Spot]`. A job that demands no accelerator, or
+    whose string does not parse, fits every worker type.
+    """
+    types = list(worker_types)
+    match = _JOB_RESOURCES_STR_RE.match(resources_str or '')
+    if match is None:
+        return types
+    demands: List[Dict[str, float]] = []
+    for part in match.group(1).split(','):
+        name, sep, count = part.strip().rpartition(':')
+        if not sep or not name or name.upper() == 'CPU':
+            continue
+        try:
+            demands.append({name: float(count)})
+        except ValueError:
+            continue
+    if not demands:
+        return types
+    return [
+        worker_type for worker_type in types if any(
+            worker_type_matches(worker_type, demand) for demand in demands)
+    ]
+
+
 def validate_service_task(task: 'sky.Task', pool: bool) -> None:
     """Validate the task for Sky Serve.
 
@@ -552,6 +654,9 @@ def validate_service_task(task: 'sky.Task', pool: bool) -> None:
             raise ValueError(
                 'Ordered resources are not supported for pools. '
                 'Use `any_of` instead, or specify a single resource.')
+
+    if pool and task.service is not None and task.service.worker_types:
+        validate_pool_worker_types(task.resources, task.service.worker_types)
 
     policy_description = ('on-demand'
                           if task.service.dynamic_ondemand_fallback else 'spot')

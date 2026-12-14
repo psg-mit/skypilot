@@ -428,6 +428,16 @@ def up(
             endpoint = f'{protocol}://{socket_endpoint}'
 
         if pool:
+            if task.service.worker_types:
+                resize_hint = ('To change the workers per type:\t'
+                               f'{ux_utils.BOLD}edit `worker_types` and run '
+                               f'sky jobs pool apply --pool {service_name} '
+                               f'<yaml_file>{ux_utils.RESET_BOLD}')
+            else:
+                resize_hint = ('To update the number of workers:\t'
+                               f'{ux_utils.BOLD}sky jobs pool apply --pool '
+                               f'{service_name} --workers 5'
+                               f'{ux_utils.RESET_BOLD}')
             logger.info(
                 f'{fore.CYAN}Pool name: '
                 f'{style.BRIGHT}{service_name}{style.RESET_ALL}'
@@ -444,10 +454,7 @@ def up(
                 f'\n{ux_utils.INDENT_SYMBOL}To terminate the pool:\t\t'
                 f'{ux_utils.BOLD}sky jobs pool down {service_name}'
                 f'{ux_utils.RESET_BOLD}'
-                f'\n{ux_utils.INDENT_LAST_SYMBOL}'
-                'To update the number of workers:\t'
-                f'{ux_utils.BOLD}sky jobs pool apply --pool {service_name} '
-                f'--workers 5{ux_utils.RESET_BOLD}'
+                f'\n{ux_utils.INDENT_LAST_SYMBOL}{resize_hint}'
                 '\n\n' + ux_utils.finishing_message('Successfully created pool '
                                                     f'{service_name!r}.'))
         else:
@@ -546,6 +553,12 @@ def update(
             with ux_utils.print_exception_no_traceback():
                 raise RuntimeError('No service configuration found in '
                                    f'existing {noun} {service_name!r}')
+        if task.service.worker_types:
+            with ux_utils.print_exception_no_traceback():
+                raise ValueError(
+                    f'Pool {service_name!r} sets workers per worker type; '
+                    'update its `worker_types` in the pool YAML instead of '
+                    'passing --workers.')
         task.set_service(task.service.copy(min_replicas=workers))
 
     task.validate()

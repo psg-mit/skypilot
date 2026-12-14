@@ -1018,6 +1018,28 @@ def get_service_schema():
                         'type': 'number',
                         'minimum': 0,
                     },
+                    'worker_types': {
+                        'type': 'object',
+                        'minProperties': 1,
+                        'additionalProperties': {
+                            'type': 'object',
+                            'additionalProperties': False,
+                            'properties': {
+                                'workers': {
+                                    'type': 'integer',
+                                    'minimum': 0,
+                                },
+                                'min_workers': {
+                                    'type': 'integer',
+                                    'minimum': 0,
+                                },
+                                'max_workers': {
+                                    'type': 'integer',
+                                    'minimum': 0,
+                                },
+                            },
+                        },
+                    },
                 },
             },
             'replica_policy': {

@@ -1128,23 +1128,69 @@ class QueueLengthAutoscaler(_AutoscalerWithHysteresis):
             if spec.queue_length_threshold is not None else
             constants.AUTOSCALER_DEFAULT_QUEUE_LENGTH_THRESHOLD)
         self._service_name: str = service_name
+        self._set_worker_types(spec)
         logger.info(f'QueueLengthAutoscaler for pool "{service_name}": '
                     f'min_replicas={self.min_replicas}, '
                     f'max_replicas={self.max_replicas}, '
-                    f'queue_length_threshold={self.queue_length_threshold}')
+                    f'queue_length_threshold={self.queue_length_threshold}, '
+                    f'worker_types={self.worker_types or None}')
+
+    def _set_worker_types(self, spec: 'service_spec.SkyServiceSpec') -> None:
+        """Takes the per worker type bounds of a pool's spec.
+
+        A type the previous spec also had keeps its target, clipped to the new
+        bounds; a new type starts at its minimum.
+        """
+        previous = getattr(self, 'worker_type_targets', {})
+        self.worker_types: Dict[str, Tuple[int, int]] = {
+            name: (bounds['min_workers'], bounds['max_workers'])
+            for name, bounds in (spec.worker_types or {}).items()
+        }
+        self.worker_type_targets: Dict[str, int] = {
+            name: max(low, min(high, previous.get(name, low)))
+            for name, (low, high) in self.worker_types.items()
+        }
+        self._desired_worker_type_targets: Dict[str, int] = dict(
+            self.worker_type_targets)
+        self._worker_type_upscale_counters: Dict[str, int] = {
+            name: 0 for name in self.worker_types
+        }
+        self._worker_type_downscale_counters: Dict[str, int] = {
+            name: 0 for name in self.worker_types
+        }
 
     def _calculate_target_num_replicas(self) -> int:
-        """Calculate target number of replicas based on queue length."""
+        """Calculate target number of replicas based on queue length.
+
+        A pool with worker types computes a target per type from the pending
+        jobs that type can run, and returns their sum.
+        """
+        if self.worker_types:
+            queue_lengths = self._worker_type_queue_lengths()
+            self._desired_worker_type_targets = {
+                name:
+                self._next_target(f'Pool "{self._service_name}" type {name}',
+                                  self.worker_type_targets[name],
+                                  queue_lengths[name], low, high)
+                for name, (low, high) in self.worker_types.items()
+            }
+            return sum(self._desired_worker_type_targets.values())
         queue_length = managed_job_state.get_pending_jobs_count_by_pool(
             self._service_name)
-        current_num_replicas = self.target_num_replicas
+        return self._next_target(f'Pool "{self._service_name}"',
+                                 self.target_num_replicas, queue_length,
+                                 self.min_replicas, self.max_replicas)
 
-        logger.info(f'[QueueLengthAutoscaler] Pool "{self._service_name}": '
+    def _next_target(self, label: str, current_num_replicas: int,
+                     queue_length: int, min_replicas: int,
+                     max_replicas: int) -> int:
+        """The next target from the queue length, within [min, max]."""
+        logger.info(f'[QueueLengthAutoscaler] {label}: '
                     f'queue_length={queue_length}, '
                     f'threshold={self.queue_length_threshold}, '
                     f'current_target_replicas={current_num_replicas}, '
-                    f'min_replicas={self.min_replicas}, '
-                    f'max_replicas={self.max_replicas}')
+                    f'min_replicas={min_replicas}, '
+                    f'max_replicas={max_replicas}')
 
         # Determine target based on queue length vs threshold
         if queue_length == 0:
@@ -1179,20 +1225,91 @@ class QueueLengthAutoscaler(_AutoscalerWithHysteresis):
             logger.info('Preventing scale to zero since there are jobs in the'
                         f'queue: {queue_length}')
 
-        clipped_target = self._clip_target_num_replicas(target_num_replicas)
+        clipped_target = max(min_replicas, min(max_replicas,
+                                               target_num_replicas))
         if clipped_target != target_num_replicas:
             logger.info(f'[QueueLengthAutoscaler] Clipped target: '
                         f'{target_num_replicas} -> {clipped_target} '
-                        f'(bounds: [{self.min_replicas}, {self.max_replicas}])')
+                        f'(bounds: [{min_replicas}, {max_replicas}])')
 
         return clipped_target
 
+    def _worker_type_queue_lengths(self) -> Dict[str, int]:
+        """The pending jobs of the pool that each worker type should serve.
+
+        A job counts toward one type it can run on: the type with the most
+        room left below its maximum, counting the jobs already assigned to
+        it, and the earlier listed type on a tie. A job that fits no type
+        counts toward none.
+        """
+        names = list(self.worker_types)
+        counts = {name: 0 for name in names}
+        room = {
+            name: high - self.worker_type_targets[name]
+            for name, (_, high) in self.worker_types.items()
+        }
+        for resources_str in (
+                managed_job_state.get_pending_job_resources_by_pool(
+                    self._service_name)):
+            fits = serve_utils.worker_types_for_job_resources(
+                resources_str, names)
+            if not fits:
+                logger.warning(f'[QueueLengthAutoscaler] A pending job of pool '
+                               f'"{self._service_name}" with resources '
+                               f'{resources_str!r} fits no worker type.')
+                continue
+            chosen = max(fits,
+                         key=lambda name:
+                         (room[name] - counts[name], -names.index(name)))
+            counts[chosen] += 1
+        return counts
+
+    def _set_target_num_replicas_with_hysteresis(self) -> None:
+        if not self.worker_types:
+            super()._set_target_num_replicas_with_hysteresis()
+            return
+        self._calculate_target_num_replicas()
+        for name, desired in self._desired_worker_type_targets.items():
+            current = self.worker_type_targets[name]
+            if current == 0 and desired > 0:
+                # Faster scale up when the type has no worker.
+                self.worker_type_targets[name] = desired
+                self._worker_type_upscale_counters[name] = 0
+                self._worker_type_downscale_counters[name] = 0
+            elif desired > current:
+                self._worker_type_upscale_counters[name] += 1
+                self._worker_type_downscale_counters[name] = 0
+                if (self._worker_type_upscale_counters[name] >=
+                        self.scale_up_threshold):
+                    self._worker_type_upscale_counters[name] = 0
+                    self.worker_type_targets[name] = desired
+            elif desired < current:
+                self._worker_type_downscale_counters[name] += 1
+                self._worker_type_upscale_counters[name] = 0
+                if (self._worker_type_downscale_counters[name] >=
+                        self.scale_down_threshold):
+                    self._worker_type_downscale_counters[name] = 0
+                    self.worker_type_targets[name] = desired
+            else:
+                self._worker_type_upscale_counters[name] = 0
+                self._worker_type_downscale_counters[name] = 0
+        self.target_num_replicas = sum(self.worker_type_targets.values())
+        logger.info(f'[QueueLengthAutoscaler] Worker type targets: '
+                    f'{self.worker_type_targets} (desired: '
+                    f'{self._desired_worker_type_targets}).')
+
     def update_version(self, version: int, spec: 'service_spec.SkyServiceSpec',
                        update_mode: serve_utils.UpdateMode) -> None:
-        super().update_version(version, spec, update_mode)
         # Update threshold.
         if isinstance(spec.queue_length_threshold, int):
             self.queue_length_threshold = spec.queue_length_threshold
+        self._set_worker_types(spec)
+        super().update_version(version, spec, update_mode)
+        if self.worker_types:
+            # Like the pool-wide target, each type's target takes its new
+            # value at once after an update.
+            self.worker_type_targets = dict(self._desired_worker_type_targets)
+            self.target_num_replicas = sum(self.worker_type_targets.values())
 
     def collect_request_information(
             self, request_aggregator_info: Dict[str, Any]) -> None:
@@ -1240,6 +1357,8 @@ class QueueLengthAutoscaler(_AutoscalerWithHysteresis):
         Overrides parent to ensure we only scale down replicas that are idle
         (not running any jobs).
         """
+        if self.worker_types:
+            return self._generate_worker_type_scaling_decisions(replica_infos)
         # Use standard hysteresis-based logic
         self._set_target_num_replicas_with_hysteresis()
 
@@ -1307,16 +1426,115 @@ class QueueLengthAutoscaler(_AutoscalerWithHysteresis):
 
         return scaling_decisions
 
+    def _replica_worker_type(
+            self, info: 'replica_managers.ReplicaInfo') -> Optional[str]:
+        """The worker type of a pool worker, or None if it is none of them.
+
+        A worker launched for a type records it in its resources override; a
+        worker launched before the pool had worker types is matched by the
+        accelerators it was launched with.
+        """
+        override = info.resources_override or {}
+        name = override.get(constants.POOL_WORKER_TYPE_OVERRIDE_KEY)
+        if name in self.worker_types:
+            return name
+        handle = info.handle()
+        launched = getattr(handle, 'launched_resources', None)
+        accelerators = getattr(launched, 'accelerators', None)
+        for name in self.worker_types:
+            if serve_utils.worker_type_matches(name, accelerators):
+                return name
+        return None
+
+    def _generate_worker_type_scaling_decisions(
+        self,
+        replica_infos: List['replica_managers.ReplicaInfo'],
+    ) -> List[AutoscalerDecision]:
+        """Scale each worker type to its own target.
+
+        A type below its target launches workers of that type; a type above
+        it scales down only idle workers. A worker of the latest version that
+        matches no type is scaled down once idle.
+        """
+        self._set_target_num_replicas_with_hysteresis()
+        by_type: Dict[str, List['replica_managers.ReplicaInfo']] = {
+            name: [] for name in self.worker_types
+        }
+        untyped: List['replica_managers.ReplicaInfo'] = []
+        for info in replica_infos:
+            if info.version != self.latest_version or info.is_terminal:
+                continue
+            name = self._replica_worker_type(info)
+            if name is None:
+                untyped.append(info)
+            else:
+                by_type[name].append(info)
+
+        scaling_decisions: List[AutoscalerDecision] = []
+        replicas_to_scale_down: List[int] = []
+        for name, infos in by_type.items():
+            target = self.worker_type_targets[name]
+            if len(infos) < target:
+                logger.info(f'[QueueLengthAutoscaler] Worker type {name}: '
+                            f'scaling up {target - len(infos)}.')
+                scaling_decisions.extend(
+                    _generate_scale_up_decisions(
+                        target - len(infos),
+                        {constants.POOL_WORKER_TYPE_OVERRIDE_KEY: name}))
+            elif len(infos) > target:
+                idle = self._get_idle_replicas(infos)
+                num_to_scale_down = min(len(infos) - target, len(idle))
+                if num_to_scale_down < len(infos) - target:
+                    logger.info(f'[QueueLengthAutoscaler] Worker type {name}: '
+                                f'{len(infos) - target} over target, only '
+                                f'{len(idle)} idle.')
+                replicas_to_scale_down.extend(
+                    _select_nonterminal_replicas_to_scale_down(
+                        num_to_scale_down, idle, self._service_name))
+        if untyped:
+            idle_untyped = self._get_idle_replicas(untyped)
+            if idle_untyped:
+                logger.info('[QueueLengthAutoscaler] Scaling down idle '
+                            'workers of no worker type: '
+                            f'{[info.replica_id for info in idle_untyped]}')
+            replicas_to_scale_down.extend(
+                info.replica_id for info in idle_untyped)
+        scaling_decisions.extend(
+            _generate_scale_down_decisions(replicas_to_scale_down))
+        return scaling_decisions
+
+    def info(self) -> Dict[str, Any]:
+        info = super().info()
+        if self.worker_types:
+            info['worker_types'] = {
+                name: {
+                    'target_num_replicas': self.worker_type_targets[name],
+                    'min_replicas': low,
+                    'max_replicas': high,
+                } for name, (low, high) in self.worker_types.items()
+            }
+        return info
+
     def _dump_dynamic_states(self) -> Dict[str, Any]:
         """Dump dynamic states from autoscaler.
 
-        Hysteresis state is handled by base class, no additional state needed.
+        Hysteresis state is handled by base class; a pool with worker types
+        also keeps each type's target.
         """
-        return {}
+        if not self.worker_types:
+            return {}
+        return {'worker_type_targets': dict(self.worker_type_targets)}
 
     def _load_dynamic_states(self, dynamic_states: Dict[str, Any]) -> None:
         """Load dynamic states to autoscaler.
 
-        Hysteresis state is handled by base class, no additional state needed.
+        Restores the targets of the worker types this autoscaler has, clipped
+        to their bounds.
         """
-        pass
+        targets = dynamic_states.pop('worker_type_targets', None) or {}
+        for name, (low, high) in self.worker_types.items():
+            if name in targets:
+                self.worker_type_targets[name] = max(
+                    low, min(high, int(targets[name])))
+        if self.worker_types:
+            self.target_num_replicas = sum(self.worker_type_targets.values())
