@@ -191,7 +191,9 @@ def _queued_rows(quota: tpu_quota.Quota,
     ``unowned`` is the requests that count in the zone's total but against no
     user: those no live cluster owns. ``reclaiming`` is the borrowed clusters
     being torn down for users within their share, and the requests each
-    holds.
+    holds. The policy prunes its reclaim record only when it next reclaims in
+    the zone, so a recorded reclaim is left out once its cluster's requests
+    are gone or it timed out.
     """
     reclaims = tpu_quota.load_reclaims()
     rows = []
@@ -203,19 +205,11 @@ def _queued_rows(quota: tpu_quota.Quota,
             'used': None,
             'unowned': None,
             'users': {},
-            'reclaiming': {
-                cluster: {
-                    'user': entry.get('user'),
-                    'for_user': entry.get('for_user'),
-                    'count': entry.get('count'),
-                }
-                for cluster, entry in sorted(reclaims.items())
-                if entry.get('zone') == zone
-            },
+            'reclaiming': {},
             'error': None,
         }
         try:
-            used, by_user = tpu_quota.queued_usage(zone)
+            used, by_user, holdings = tpu_quota.queued_snapshot(zone)
         except Exception as e:  # pylint: disable=broad-except
             row['error'] = common_utils.format_exception(e)
             rows.append(row)
@@ -227,6 +221,15 @@ def _queued_rows(quota: tpu_quota.Quota,
                 'used': count,
                 'limit': quota.queued_user_limit(user, zone),
             } for user, count in sorted(by_user.items()) if count
+        }
+        unfinished = tpu_quota.unfinished_reclaims(reclaims, zone, holdings,
+                                                   time.time())
+        row['reclaiming'] = {
+            cluster: {
+                'user': entry.get('user'),
+                'for_user': entry.get('for_user'),
+                'count': entry.get('count'),
+            } for cluster, entry in sorted(unfinished.items())
         }
         rows.append(row)
     return rows

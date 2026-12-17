@@ -1218,7 +1218,7 @@ def test_queued_usage_counts_unlisted_reservations(usage):
         running('r4', 'elsewhere', zone='europe-west4-a'),
     ]
     # 4 listed (1 of bob's, 3 orphaned) + bob's 2 unlisted reservations.
-    assert tpu_quota.queued_usage('us-central2-b') == (6, {'bob': 3})
+    assert tpu_quota.queued_snapshot('us-central2-b')[:2] == (6, {'bob': 3})
 
 
 def test_zone_queued_resources_counts_every_request(monkeypatch):
