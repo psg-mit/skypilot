@@ -1,7 +1,9 @@
 """Tests for sky.policies.tpu_quota_report."""
 # pylint: disable=redefined-outer-name
 import hashlib
+import json
 import os
+import time
 from types import SimpleNamespace
 from unittest import mock
 
@@ -127,8 +129,16 @@ def test_report_usage_and_zones(quota_path, no_gcp, monkeypatch, tmp_path):
     monkeypatch.setattr(tpu_quota, '_job_records', lambda: [])
     monkeypatch.setattr(tpu_quota, '_running_requests', lambda: [])
     reclaims = tmp_path / 'reclaims.json'
-    reclaims.write_text('{"b": {"zone": "us-central2-b", "user": "alice", '
-                        '"for_user": "carol", "count": 1, "started_at": 0}}')
+    reclaims.write_text(
+        json.dumps({
+            'b': {
+                'zone': 'us-central2-b',
+                'user': 'alice',
+                'for_user': 'carol',
+                'count': 1,
+                'started_at': time.time(),
+            }
+        }))
     monkeypatch.setattr(tpu_quota, 'RECLAIMS_FILE', str(reclaims))
     listed = {
         'us-central2-b': (50, {
@@ -226,6 +236,56 @@ def test_report_usage_and_zones(quota_path, no_gcp, monkeypatch, tmp_path):
             'error': None
         },
     ]
+
+
+def test_report_leaves_out_finished_reclaims(quota_path, no_gcp, monkeypatch,
+                                             tmp_path):
+    quota_path.write_text('queued_resources: {us-central2-b: 50}\n')
+    zone = 'us-central2-b'
+    clusters = [
+        _cluster('alice', 'tpu-v4-8', True, zone, True, name)
+        for name in ('running', 'stuck')
+    ]
+    monkeypatch.setattr(tpu_quota, '_cluster_records', lambda: clusters)
+    monkeypatch.setattr(tpu_quota, '_job_records', lambda: [])
+    monkeypatch.setattr(tpu_quota, '_running_requests', lambda: [])
+    monkeypatch.setattr(
+        tpu_quota, '_zone_queued_resources', lambda zone: (2, {
+            'running-abcd': ['WAITING_FOR_RESOURCES'],
+            'stuck-abcd': ['ACTIVE'],
+        }))
+    now = time.time()
+    started = {
+        'running': now,
+        'gone': now,
+        'stuck': now - tpu_quota.RECLAIM_TIMEOUT_SECONDS - 60,
+    }
+    # `gone` holds no request any more; `stuck` still does, but the policy no
+    # longer counts its reclaim.
+    record = json.dumps({
+        name: {
+            'zone': zone,
+            'user': 'alice',
+            'for_user': 'carol',
+            'count': 1,
+            'started_at': started_at,
+        } for name, started_at in started.items()
+    })
+    reclaims = tmp_path / 'reclaims.json'
+    reclaims.write_text(record)
+    monkeypatch.setattr(tpu_quota, 'RECLAIMS_FILE', str(reclaims))
+    row, = tpu_quota_report.quota_report()['queued_resources']
+    assert row['error'] is None
+    assert row['reclaiming'] == {
+        'running': {
+            'user': 'alice',
+            'for_user': 'carol',
+            'count': 1
+        }
+    }
+    # The policy prunes the record, under its admission lock; the report does
+    # not write it.
+    assert reclaims.read_text() == record
 
 
 def test_report_lists_zones_where_gcp_sets_a_queue_limit(

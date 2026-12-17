@@ -652,7 +652,7 @@ def _record_admission(user: str,
 
     The reservation's ``demand`` is counted by ``current_usage`` until the
     launched cluster (or managed job, matched by name) is visible, and its
-    ``queued`` requests by ``queued_usage`` until the cluster's queued
+    ``queued`` requests by ``queued_snapshot`` until the cluster's queued
     resources are listed in their zone; both stop counting when the request
     leaves the RUNNING status. Outside of a request context (unit tests,
     in-process launches) there is no request row to write to.
@@ -838,6 +838,24 @@ def save_reclaims(reclaims: Dict[str, Dict[str, Any]]) -> None:
     common_utils.atomic_write_text(path, json.dumps(reclaims), mode=0o600)
 
 
+def _reclaim_timed_out(entry: Dict[str, Any], now: float) -> bool:
+    return now - float(entry.get('started_at', 0)) > RECLAIM_TIMEOUT_SECONDS
+
+
+def unfinished_reclaims(reclaims: Dict[str, Dict[str, Any]], zone: str,
+                        holdings: List[Holding],
+                        now: float) -> Dict[str, Dict[str, Any]]:
+    """The recorded reclaims in a zone that still run: the cluster holds
+    requests there, and the reclaim has not timed out. Only reads."""
+    present = {h.cluster for h in holdings}
+    return {
+        cluster: entry
+        for cluster, entry in reclaims.items()
+        if entry.get('zone') == zone and cluster in present and
+        not _reclaim_timed_out(entry, now)
+    }
+
+
 def reclaims_in_flight(zone: str, holdings: List[Holding],
                        now: float) -> Dict[str, Dict[str, Any]]:
     """The reclaims in a zone whose cluster still holds requests there.
@@ -846,22 +864,18 @@ def reclaims_in_flight(zone: str, holdings: List[Holding],
     the zone) or timed out.
     """
     reclaims = load_reclaims()
-    present = {h.cluster: h for h in holdings}
+    present = {h.cluster for h in holdings}
+    unfinished = unfinished_reclaims(reclaims, zone, holdings, now)
     kept: Dict[str, Dict[str, Any]] = {}
     for cluster, entry in reclaims.items():
-        if entry.get('zone') != zone:
+        if entry.get('zone') != zone or cluster in unfinished:
             kept[cluster] = entry
-            continue
-        if cluster not in present:
-            continue
-        if now - float(entry.get('started_at', 0)) > RECLAIM_TIMEOUT_SECONDS:
+        elif cluster in present:
             logger.warning(f'Reclaim of {cluster} in {zone} timed out; it may '
                            'be reclaimed again.')
-            continue
-        kept[cluster] = entry
     if kept != reclaims:
         save_reclaims(kept)
-    return {c: e for c, e in kept.items() if e.get('zone') == zone}
+    return unfinished
 
 
 def choose_victims(
@@ -1141,12 +1155,6 @@ def queued_snapshot(
         count += amount
         by_user[user] = by_user.get(user, 0) + amount
     return count, by_user, holdings
-
-
-def queued_usage(zone: str) -> Tuple[int, Dict[str, int]]:
-    """The queued-resource requests in a zone, in total and per user."""
-    count, by_user, _ = queued_snapshot(zone)
-    return count, by_user
 
 
 def _admission_lock() -> locks.DistributedLock:
