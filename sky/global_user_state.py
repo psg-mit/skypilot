@@ -742,6 +742,25 @@ def add_or_update_user(
                 return (False, user) if return_user else False
 
         if engine.dialect.name == db_utils.SQLAlchemyDialect.SQLITE.value:
+            # Every request the executor runs records its user here, so on a
+            # busy server the INSERT OR IGNORE + UPDATE below took SQLite's
+            # single write lock for nearly every request, only to rewrite an
+            # unchanged row, and requests failed with "database is locked".
+            # Read first, and write only when something changes.
+            existing = session.query(user_table).filter_by(id=user.id).first()
+            if (existing is not None and existing.name == user.name and
+                (not user.password or existing.password == user.password) and
+                (not user.user_type or existing.type == user.user_type)):
+                if not return_user:
+                    return False
+                return False, models.User(
+                    id=existing.id,
+                    name=existing.name,
+                    password=existing.password,
+                    created_at=existing.created_at,
+                    user_type=existing.type,
+                    preferred_workspace=existing.preferred_workspace,
+                )
             # For SQLite, use INSERT OR IGNORE followed by UPDATE to detect new
             # vs existing
             insert_func = sqlite.insert
