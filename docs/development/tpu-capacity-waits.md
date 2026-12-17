@@ -20,6 +20,10 @@ a launch that failed mid-create (for example on a locked database) left a
 cluster record in INIT and its pool worker in FAILED_CLEANUP permanently,
 since every teardown refused with "Unresolved TPU create". Journals written
 before rows recorded `submitted_at` are timed from `queue_started_at`.
+Journals older still record neither; they are timed from the earlier of the
+creating request's finish and the journal's last write. The request sent the
+RPC before it finished, and the RPC follows the save that marks its row
+`submitting` with no wait in between, so either time bounds the send.
 
 The capacity-wait deadline is seven days (604,800 seconds) from the original
 allocation intent, for both durable API requests and blocking launches.

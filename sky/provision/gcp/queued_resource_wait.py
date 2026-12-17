@@ -252,13 +252,16 @@ def validate_teardown(project: str, zone: str, cluster: str,
                 row['phase'] = 'observed'
             elif (row['phase'] not in _UNALLOCATED_PHASES and
                   not row.get('create_time')):
-                if not resolve_absent_create(value, name, row):
+                if not resolve_absent_create(value, name, row, path):
                     raise common.ProvisionerError(
                         f'Unresolved TPU create {name}; retain ownership')
         save(path, value)
 
 
-def resolve_absent_create(value: dict, name: str, row: dict) -> bool:
+def resolve_absent_create(value: dict,
+                          name: str,
+                          row: dict,
+                          path: Optional[pathlib.Path] = None) -> bool:
     """Settle an unconfirmed create that the provider proves never existed.
 
     A create RPC whose outcome was lost (`submitting`, or `submitted` with no
@@ -269,7 +272,8 @@ def resolve_absent_create(value: dict, name: str, row: dict) -> bool:
     the row becomes `absent` and teardown proceeds. Any other answer, or an
     earlier one, keeps the row unresolved. Rows without `submitted_at`
     (journals written before it was recorded) are timed from the journal's
-    `queue_started_at`, which precedes the RPC.
+    `queue_started_at`, which precedes the RPC. Journals older still, which
+    record neither, are timed from `_legacy_send_bound`.
 
     Returns True when the row was resolved; the caller saves the journal.
     """
@@ -277,6 +281,8 @@ def resolve_absent_create(value: dict, name: str, row: dict) -> bool:
                             'submitted') or row.get('create_time'):
         return False
     sent_at = row.get('submitted_at', value.get('queue_started_at'))
+    if sent_at is None:
+        sent_at = _legacy_send_bound(value, path)
     if sent_at is None or time.time() - float(sent_at) < UNCERTAIN_CREATE_GRACE:
         return False
     try:
@@ -291,6 +297,36 @@ def resolve_absent_create(value: dict, name: str, row: dict) -> bool:
     row['phase'] = 'absent'
     row['absent_at'] = time.time()
     return True
+
+
+def _legacy_send_bound(value: dict,
+                       path: Optional[pathlib.Path]) -> Optional[float]:
+    """The latest time a journal that records no send time sent its creates.
+
+    Every create RPC is sent by the request that wrote the journal, so it was
+    sent before that request finished. The RPC also follows the save that marks
+    its row `submitting` with no wait in between, so it was sent within its own
+    start-up time of the journal's last write, which `UNCERTAIN_CREATE_GRACE`
+    dwarfs. Either bound holds alone; the earlier is the tighter. A request
+    record pruned before its journal was protected leaves only the write time.
+    Returns None when neither is known.
+    """
+    bounds = []
+    if path is not None:
+        try:
+            bounds.append(path.stat().st_mtime)
+        except OSError:
+            pass
+    # This import would form a requests/provision initialization cycle.
+    # pylint: disable=import-outside-toplevel
+    from sky.server.requests import requests
+    try:
+        request = requests.get_request(value['request_id'])
+    except Exception:  # pylint: disable=broad-except
+        request = None
+    if request is not None and request.finished_at is not None:
+        bounds.append(float(request.finished_at))
+    return min(bounds) if bounds else None
 
 
 def prepare(path: pathlib.Path, project: str, zone: str, cluster: str,
